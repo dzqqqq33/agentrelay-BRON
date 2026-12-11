@@ -1,0 +1,60 @@
+# Example provider configurations for agent-relay
+# Copy to ~/.agent-relay/providers.toml (or set RELAY_PROVIDERS_FILE) to customize.
+# Never put raw API keys in this file — only reference environment variable names in secret_env_map.
+
+[providers.codex]
+cli = "codex"
+protocol = "codex_exec"
+stream_format = "codex_jsonl"
+verification_status = "verified"
+
+[providers.claude]
+cli = "claude"
+protocol = "anthropic_messages"
+stream_format = "claude_stream_json"
+verification_status = "verified"
+
+[providers.deepseek]
+cli = "claude"
+protocol = "anthropic_messages"
+stream_format = "claude_stream_json"
+default_model = "deepseek-chat"
+verification_status = "verified"
+[providers.deepseek.env]
+ANTHROPIC_BASE_URL = "https://api.deepseek.com/anthropic"
+API_TIMEOUT_MS = "600000"
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+[providers.deepseek.secret_env_map]
+ANTHROPIC_AUTH_TOKEN = "DEEPSEEK_API_KEY"
+ANTHROPIC_API_KEY = "DEEPSEEK_API_KEY"
+
+[providers.glm]
+cli = "claude"
+protocol = "anthropic_messages"
+stream_format = "claude_stream_json"
+default_model = "glm-4.7"
+verification_status = "example_unverified"
+[providers.glm.env]
+ANTHROPIC_BASE_URL = "https://open.bigmodel.cn/api/anthropic"
+API_TIMEOUT_MS = "600000"
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+ANTHROPIC_DEFAULT_HAIKU_MODEL = "glm-4.5-air"
+ANTHROPIC_DEFAULT_SONNET_MODEL = "glm-4.7"
+ANTHROPIC_DEFAULT_OPUS_MODEL = "glm-4.7"
+[providers.glm.secret_env_map]
+ANTHROPIC_AUTH_TOKEN = "ZHIPU_API_KEY"
+ANTHROPIC_API_KEY = "ZHIPU_API_KEY"
+
+[providers.kimi]
+cli = "claude"
+protocol = "anthropic_messages"
+stream_format = "claude_stream_json"
+default_model = "kimi-k2-thinking"
+verification_status = "example_unverified"
+[providers.kimi.env]
+ANTHROPIC_BASE_URL = "https://api.moonshot.cn/anthropic"
+API_TIMEOUT_MS = "600000"
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+[providers.kimi.secret_env_map]
+ANTHROPIC_AUTH_TOKEN = "MOONSHOT_API_KEY"
+ANTHROPIC_API_KEY = "MOONSHOT_API_KEY"

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-relay"
+version = "1.0.0"
+description = "Zero-dependency, file-backed, Git-worktree relay protocol for heterogeneous local CLI coding agents with subagent helpers, verification gates, soft-steering, and a live zero-token UI."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["ai-agents", "codex", "claude-code", "deepseek", "git-worktree", "multi-agent", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.scripts]
+agent-relay = "agent_relay.cli:main"
+relay = "agent_relay.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_relay = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

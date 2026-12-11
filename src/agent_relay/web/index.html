@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Relay</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=1.0">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="topbar-row">
+        <select id="run-select" class="run-select" aria-label="Select relay run">
+          <option value="">Loading...</option>
+        </select>
+        <button id="btn-refresh" class="icon-btn" type="button" title="Refresh now">↻</button>
+      </div>
+      <div class="topbar-meta">
+        <label class="toggle-label">
+          <input id="chk-all" type="checkbox"> Include closed
+        </label>
+        <span id="mode-badge" class="mode-badge">Connecting...</span>
+      </div>
+    </header>
+
+    <div id="overlap-banner" class="banner banner-warn hidden"></div>
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="empty-state" class="empty hidden">
+      <div class="empty-title">No matching Agent Relay boards</div>
+      <div class="empty-sub">Start a relay run or run <code>relay demo --keep</code> to watch live multi-agent turns, helpers, verification gates, diffs, and soft-steering at zero model token cost.</div>
+    </div>
+
+    <main id="detail" class="detail hidden">
+      <section class="card hero-card">
+        <div class="hero-top">
+          <span id="turn-badge" class="badge">-</span>
+          <span id="rev-meta" class="mono muted">#0</span>
+        </div>
+        <div id="brief-text" class="brief"></div>
+        <div id="issue-box" class="banner banner-danger hidden"></div>
+        <div id="stats-grid" class="stats-grid"></div>
+        <div class="hero-actions">
+          <button id="btn-jump-reviewer" class="btn btn-ghost hidden" type="button">Open Reviewer Chat</button>
+          <button id="btn-pause" class="btn btn-warn" type="button">Pause Dispatch</button>
+          <button id="btn-stop" class="btn btn-danger" type="button">Stop Run</button>
+        </div>
+      </section>
+
+      <section id="verify-card" class="card gate-card hidden">
+        <div class="section-head">
+          <span class="section-title">Verification Gate</span>
+          <span id="verify-status-pill" class="badge">-</span>
+        </div>
+        <div id="verify-meta" class="small mono muted"></div>
+        <pre id="verify-log" class="stderr-noise hidden"></pre>
+        <div id="verify-actions" class="action-row hidden">
+          <button id="btn-verify-approve" class="btn btn-ok" type="button">Approve &amp; Run on Locked SHA</button>
+          <input id="verify-waive-reason" class="inline-input" type="text" placeholder="Waive reason (optional)">
+          <button id="btn-verify-waive" class="btn btn-warn" type="button">Waive</button>
+        </div>
+      </section>
+
+      <section id="helpers-card" class="card hidden">
+        <div class="section-head">
+          <span class="section-title">Subagent Helpers</span>
+          <span id="helpers-meta" class="muted small"></span>
+        </div>
+        <div id="helpers-list" class="helpers-list"></div>
+      </section>
+
+      <section id="user-gate-card" class="card gate-card hidden">
+        <div class="section-title">Human Decision Gate (NEXT_TURN: user)</div>
+        <div id="user-gate-hint" class="muted small"></div>
+        <div id="draft-conflict-banner" class="banner banner-warn hidden"></div>
+        <textarea id="user-reply-input" class="input-area" rows="2" placeholder="Enter decision or reply..."></textarea>
+        <div class="action-row">
+          <button id="btn-user-answer" class="btn btn-primary" type="button">Reply &amp; Resume (ANSWER)</button>
+          <button id="btn-user-accept" class="btn btn-ok hidden" type="button">Accept Delivery (ACCEPT)</button>
+          <button id="btn-user-stop" class="btn btn-danger" type="button">Close (STOP)</button>
+        </div>
+      </section>
+
+      <section id="steer-card" class="card steer-card">
+        <div class="section-head">
+          <span class="section-title">Soft-Steering Queue</span>
+          <span id="steer-count" class="muted small">0 queued</span>
+        </div>
+        <div id="steer-list" class="steer-list"></div>
+        <textarea id="steer-input" class="input-area" rows="2" placeholder="Queue non-interrupting guidance for the worker's next turn..."></textarea>
+        <div class="action-row">
+          <button id="btn-steer-send" class="btn btn-primary" type="button">Queue Steer</button>
+          <button id="btn-steer-resume" class="btn btn-ok hidden" type="button">Steer &amp; Resume</button>
+        </div>
+      </section>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab on" data-tab="stream" type="button">Live Stream</button>
+        <button class="tab" data-tab="board" type="button">Board</button>
+        <button class="tab" data-tab="diff" type="button">Diff</button>
+      </nav>
+
+      <section id="pane-stream" class="pane">
+        <div id="changed-files" class="chips-wrap"></div>
+        <div id="stream-list" class="stream-list"></div>
+        <div id="stderr-box" class="hidden"></div>
+      </section>
+
+      <section id="pane-board" class="pane hidden">
+        <div id="board-list" class="board-list"></div>
+      </section>
+
+      <section id="pane-diff" class="pane hidden">
+        <div class="diff-toolbar">
+          <button id="diff-mode-inc" class="seg-btn on" type="button">Incremental Diff</button>
+          <button id="diff-mode-full" class="seg-btn" type="button">Full Diff</button>
+          <button id="diff-mode-review" class="seg-btn" type="button">REVIEW.md</button>
+        </div>
+        <div id="diff-meta" class="muted small mono"></div>
+        <pre id="diff-view" class="diff-view"></pre>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js?v=1.0"></script>
+</body>
+</html>

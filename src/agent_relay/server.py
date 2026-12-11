@@ -1,0 +1,311 @@
+"""Pure-stdlib loopback HTTP server (`relay serve [RUN]`) with Host/Origin/token & 409 conflict guards."""
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+import secrets
+from threading import Thread
+from urllib.parse import parse_qs, urlparse
+
+from . import config, observe, runtime, store
+
+RUN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+class RelayServerState:
+    def __init__(self, *, root: Path, bound_run: Path | None, writable: bool, host: str, port: int):
+        self.root = root.resolve()
+        self.bound_run = bound_run.resolve() if bound_run else None
+        self.bound_run_id = self.bound_run.name if self.bound_run else None
+        self.writable = bool(writable and self.bound_run is not None)
+        self.host = host
+        self.port = port
+        self.bootstrap_code = secrets.token_urlsafe(32)
+        self.bootstrap_consumed = False
+        self.session_token = secrets.token_urlsafe(32)
+
+    def allowed_hosts(self) -> set[str]:
+        return {f"127.0.0.1:{self.port}", f"localhost:{self.port}", "127.0.0.1", "localhost"}
+
+    def allowed_origins(self) -> set[str]:
+        return {f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"}
+
+    def resolve_run(self, run_id: str) -> Path:
+        if not isinstance(run_id, str) or not RUN_ID_RE.match(run_id):
+            raise ValueError("Invalid run ID")
+        if self.bound_run_id and run_id != self.bound_run_id:
+            raise PermissionError("This server session is scoped to a single run")
+        if self.bound_run and run_id == self.bound_run_id:
+            return self.bound_run
+        return self.root / run_id
+
+
+def make_handler(srv_state: RelayServerState):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # Never log query strings or tokens to stderr
+            return
+
+        def _send_bytes(self, code: int, body: bytes, content_type: str):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: dict):
+            self._send_bytes(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+        def _check_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            return host in srv_state.allowed_hosts()
+
+        def _check_origin_for_write(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if not origin or origin not in srv_state.allowed_origins():
+                return False
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            return ctype == "application/json"
+
+        def _check_token(self) -> bool:
+            provided = (self.headers.get("X-Relay-Token") or "").strip()
+            return bool(provided) and secrets.compare_digest(provided, srv_state.session_token)
+
+        def _read_json_body(self) -> dict:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 128 * 1024:
+                raise ValueError("Invalid or oversized request body")
+            raw = self.rfile.read(length)
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON object required")
+            return obj
+
+        def do_GET(self):
+            if not self._check_host():
+                self._send_json(403, {"error": "Invalid Host header"})
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+            if path == "/":
+                self._send_bytes(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+                return
+            if path == "/styles.css":
+                self._send_bytes(200, (WEB_DIR / "styles.css").read_bytes(), "text/css; charset=utf-8")
+                return
+            if path == "/app.js":
+                self._send_bytes(200, (WEB_DIR / "app.js").read_bytes(), "application/javascript; charset=utf-8")
+                return
+            if path == "/preload.js":
+                # Standalone browser shim (no-op when outside Antigravity sidecar)
+                self._send_bytes(200, b"/* standalone browser mode */\n", "application/javascript; charset=utf-8")
+                return
+            if path == "/api/meta":
+                self._send_json(200, {
+                    "ok": True,
+                    "standalone": True,
+                    "writable": srv_state.writable,
+                    "bound_run_id": srv_state.bound_run_id,
+                    "requires_auth": True,
+                })
+                return
+
+            if not self._check_token():
+                self._send_json(401, {"error": "Unauthorized: valid X-Relay-Token required"})
+                return
+
+            try:
+                if path == "/api/runs":
+                    if srv_state.bound_run:
+                        data = dict(
+                            runs=[observe.run_summary_light(srv_state.bound_run, compute_files=True)],
+                            overlaps=[],
+                        )
+                    else:
+                        include_all = qs.get("all") in ("1", "true")
+                        data = observe.list_runs(srv_state.root, include_all=include_all)
+                    raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                    etag = _hash(raw)
+                    if qs.get("etag") == etag:
+                        self._send_json(200, {"ok": True, "unchanged": True, "etag": etag})
+                        return
+                    self._send_json(200, {"ok": True, "unchanged": False, "etag": etag, **data})
+                    return
+
+                if path == "/api/run":
+                    rp = srv_state.resolve_run(qs.get("id", ""))
+                    tail_n = max(5, min(100, int(qs.get("tail", "40"))))
+                    detail = observe.run_detail(rp, tail_n=tail_n)
+                    raw = json.dumps(detail, ensure_ascii=False, sort_keys=True)
+                    etag = _hash(raw)
+                    if qs.get("etag") == etag:
+                        self._send_json(200, {"ok": True, "unchanged": True, "etag": etag})
+                        return
+                    self._send_json(200, {"ok": True, "unchanged": False, "etag": etag, "run": detail})
+                    return
+
+                self._send_json(404, {"error": "Not found"})
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+            except (ValueError, FileNotFoundError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def do_POST(self):
+            if not self._check_host():
+                self._send_json(403, {"error": "Invalid Host header"})
+                return
+            if not self._check_origin_for_write():
+                self._send_json(403, {"error": "Forbidden: Origin and Content-Type: application/json required"})
+                return
+            path = urlparse(self.path).path
+
+            try:
+                data = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/auth/exchange":
+                code = str(data.get("bootstrap") or "")
+                if srv_state.bootstrap_consumed or not secrets.compare_digest(code, srv_state.bootstrap_code):
+                    self._send_json(401, {"error": "Invalid or already-consumed bootstrap token"})
+                    return
+                srv_state.bootstrap_consumed = True
+                self._send_json(200, {
+                    "ok": True,
+                    "token": srv_state.session_token,
+                    "writable": srv_state.writable,
+                    "bound_run_id": srv_state.bound_run_id,
+                })
+                return
+
+            if not self._check_token():
+                self._send_json(401, {"error": "Unauthorized"})
+                return
+            if not srv_state.writable:
+                self._send_json(403, {"error": "Read-only server mode (pass a single RUN without --readonly to enable writes)"})
+                return
+
+            req_id = data.get("request_id")
+            try:
+                rp = srv_state.resolve_run(data.get("id", ""))
+                if path == "/api/steer":
+                    res = store.steer_add(
+                        rp,
+                        str(data.get("body") or ""),
+                        resume=bool(data.get("resume")),
+                        expected_revision=data.get("expected_revision"),
+                        request_id=req_id,
+                    )
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/steer-clear":
+                    target = str(data.get("target") or "all").strip()
+                    if not re.match(r"^(all|st-\d+)$", target):
+                        raise ValueError("Invalid steering target")
+                    res = store.steer_clear(rp, target, request_id=req_id)
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/pause":
+                    action = "STOP" if data.get("action") == "STOP" else "PAUSE"
+                    reason = str(data.get("reason") or "Logical pause from web dashboard").strip()
+                    # Browser v1.0 performs logical pause/stop only; hard-cancel stays in CLI until v1.1
+                    res = store.cancel_run(
+                        rp,
+                        action=action,
+                        body=reason,
+                        hard_kill=False,
+                        request_id=req_id,
+                    )
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/user-reply":
+                    at = int(data.get("at"))
+                    kind = str(data.get("kind") or "")
+                    if kind not in ("ANSWER", "ACCEPT", "STOP"):
+                        raise ValueError("Unsupported user reply kind")
+                    res = store.post_event(
+                        rp,
+                        actor="user",
+                        at=at,
+                        kind=kind,
+                        body=str(data.get("body") or ""),
+                        expected_sha=data.get("expected_sha"),
+                        request_id=req_id,
+                    )
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/verify-approve":
+                    vid = str(data.get("verify_id") or "")
+                    sha = str(data.get("expected_sha") or "")
+                    res = store.verify_approve(rp, vid, expected_sha=sha, approver="web_user", request_id=req_id)
+                    if res.get("changed") and data.get("run_now", True):
+                        Thread(target=runtime.run_verification, args=(rp, vid), daemon=True).start()
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                if path == "/api/verify-waive":
+                    vid = str(data.get("verify_id") or "")
+                    sha = str(data.get("expected_sha") or "")
+                    reason = str(data.get("reason") or "")
+                    res = store.verify_waive(rp, vid, expected_sha=sha, reason=reason, approver="web_user", request_id=req_id)
+                    self._send_json(200, {"ok": True, "result": res})
+                    return
+
+                self._send_json(404, {"error": "Not found"})
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+            except store.ConflictError as exc:
+                self._send_json(409, {"error": str(exc), "conflict": True})
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+    return Handler
+
+
+def create_server(*, root: Path | None = None, bound_run: Path | None = None, writable: bool = True, port: int = 8765):
+    host = "127.0.0.1"
+    eff_root = (root or config.runs_root()).resolve()
+    srv_state = RelayServerState(root=eff_root, bound_run=bound_run, writable=writable, host=host, port=port)
+    httpd = ThreadingHTTPServer((host, port), make_handler(srv_state))
+    srv_state.port = httpd.server_address[1]
+    return httpd, srv_state
+
+
+def serve_forever(*, root: Path | None = None, bound_run: Path | None = None, writable: bool = True, port: int = 8765):
+    httpd, srv_state = create_server(root=root, bound_run=bound_run, writable=writable, port=port)
+    mode_label = "WRITABLE (scoped to run)" if srv_state.writable else "READ-ONLY"
+    url = f"http://127.0.0.1:{srv_state.port}/?bootstrap={srv_state.bootstrap_code}"
+    print(f"agent-relay web dashboard [{mode_label}]", flush=True)
+    print(f"Open once in your browser: {url}", flush=True)
+    if srv_state.bound_run:
+        print(f"Bound run: {srv_state.bound_run}", flush=True)
+    else:
+        print(f"Overview root: {srv_state.root} (pass a specific RUN path to enable interactive controls)", flush=True)
+    print("Press Ctrl-C to stop.", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()

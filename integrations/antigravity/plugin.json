@@ -1,0 +1,12 @@
+{
+  "name": "relay-panel",
+  "displayName": "Agent Relay",
+  "version": "1.0.0",
+  "description": "Zero-token native side-pane monitor for agent-relay sessions: live turns, subagent helpers, verification gates, incremental diffs, and soft-steering.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Agent Relay panel",
+    "Show live progress of active relay runs",
+    "Queue a soft-steering note for the active run"
+  ]
+}

@@ -1,0 +1,517 @@
+"""Command-line entrypoint for agent-relay (`relay` / `agent-relay`)."""
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from . import __version__, checkpoint, config, demo, observe, providers, runtime, server, store
+
+
+def _wait_gate(run: Path, after: int, timeout: int) -> None:
+    until = time.monotonic() + timeout
+    while True:
+        state = store.load(run)
+        if state["events"][-1]["seq"] > after or state["next"] == "closed":
+            print(json.dumps(store.snapshot(state, after), ensure_ascii=False))
+            return
+        if time.monotonic() >= until:
+            raise TimeoutError("Deadline reached. Gate remains on the board.")
+        time.sleep(min(1.0, max(0.05, until - time.monotonic())))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="relay",
+        description="Lightweight file-backed Git-worktree relay for heterogeneous local CLI coding agents.",
+    )
+    parser.add_argument("--version", action="version", version=f"agent-relay {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="initialize a new relay board (reads brief from stdin)")
+    p_init.add_argument("--worker", default="codex", help="worker provider/role name (e.g. codex, claude, deepseek, glm, kimi, generic)")
+    p_init.add_argument("--reviewer", default="manual", help="reviewer provider/role name (e.g. manual, antigravity, deepseek, claude, codex)")
+    p_init.add_argument("--worker-model", help="override model for worker provider")
+    p_init.add_argument("--reviewer-model", help="override model for reviewer provider")
+    p_init.add_argument("--agy-reviewer", help="optional Antigravity reviewer conversation UUID")
+    p_init.add_argument("--notify-cmd", help="optional shell command notified on reviewer gates (receives RELAY_NOTIFY_MESSAGE)")
+    p_init.add_argument("--sandbox", choices=providers.SANDBOX_MODES, default="workspace-write",
+                        help="worker sandbox mode (default: workspace-write; use danger only in trusted isolated envs)")
+    p_init.add_argument("--limit", type=int, default=3, help="max automated reviewer feedback rounds")
+    p_init.add_argument("--worker-cwd", type=Path)
+    p_init.add_argument("--worker-cmd", help="override executable for worker provider")
+    p_init.add_argument("--worker-arg", action="append", default=[])
+    p_init.add_argument("--repo", type=Path)
+    p_init.add_argument("--worktree", action="store_true")
+    p_init.add_argument("--from-head", action="store_true")
+    p_init.add_argument("--min-free-gib", type=float, default=1.0)
+    p_init.add_argument("--scope-file", action="append", default=[])
+    p_init.add_argument("--verify-policy", choices=store.VERIFY_POLICIES, default="off")
+    p_init.add_argument("--verify-cmd", help="deterministic verification command run outside board lock on delivery SHA")
+    p_init.add_argument("--verify-timeout", type=int, default=300)
+    p_init.add_argument("--helper-policy", choices=store.HELPER_POLICIES, default="off",
+                        help="subagent helper policy: off | readonly | worktree")
+    p_init.add_argument("--max-helpers-concurrent", type=int, default=3)
+    p_init.add_argument("--max-helpers-total", type=int, default=6)
+    p_init.add_argument("--helper-timeout", type=int, default=600)
+
+    # providers
+    p_prov = sub.add_parser("providers", help="list built-in and configured providers and their verification status")
+    p_prov.add_argument("--json", dest="as_json", action="store_true")
+
+    # ls / status / tail
+    p_ls = sub.add_parser("ls", help="list active/unmerged runs and cross-worktree overlaps")
+    p_ls.add_argument("--all", action="store_true")
+    p_ls.add_argument("--json", dest="as_json", action="store_true")
+
+    p_st = sub.add_parser("status", help="show live status and stream summary for a run")
+    p_st.add_argument("run", type=Path)
+    p_st.add_argument("--tail", type=int, default=10)
+    p_st.add_argument("--detail", action="store_true")
+    p_st.add_argument("--json", dest="as_json", action="store_true")
+
+    p_tail = sub.add_parser("tail", help="stream board and worker events for a run")
+    p_tail.add_argument("run", type=Path)
+    p_tail.add_argument("--follow", "-f", action="store_true")
+    p_tail.add_argument("--interval", type=float, default=1.0)
+    p_tail.add_argument("-n", type=int, default=15)
+
+    # show / post / wait / daemon
+    p_show = sub.add_parser("show", help="show JSON state snapshot")
+    p_show.add_argument("run", type=Path)
+    p_show.add_argument("--after", type=int, default=0)
+
+    p_post = sub.add_parser("post", help="advance a gate (reads body from stdin)")
+    p_post.add_argument("run", type=Path)
+    p_post.add_argument("--as", dest="actor", required=True, choices=("worker", "reviewer", "user"))
+    p_post.add_argument("--at", type=int, required=True)
+    p_post.add_argument("--red", action="store_true")
+    p_post.add_argument("--unbaselined", action="append", default=[])
+    p_post.add_argument("--kill", action="store_true")
+    p_post.add_argument("--grace", type=float, default=5.0)
+    p_post.add_argument("--sha", dest="expected_sha", help="optional expected checkpoint SHA")
+    p_post.add_argument("kind", choices=store.ACTIONS)
+
+    p_wait = sub.add_parser("wait", help="block until board advances past --after")
+    p_wait.add_argument("run", type=Path)
+    p_wait.add_argument("--after", type=int, required=True)
+    p_wait.add_argument("--timeout", type=int, default=600)
+
+    p_daemon = sub.add_parser("daemon", help="run automatic relay orchestrator loop")
+    p_daemon.add_argument("run", type=Path)
+    p_daemon.add_argument("--timeout", type=int, default=3600)
+
+    # steer / cancel
+    p_steer = sub.add_parser("steer", help="queue or clear non-interrupting soft-steering notes")
+    p_steer.add_argument("run", type=Path)
+    p_steer.add_argument("message", nargs="?")
+    p_steer.add_argument("--resume", action="store_true")
+    p_steer.add_argument("--clear", metavar="ID|all")
+
+    p_cancel = sub.add_parser("cancel", help="pause/stop a run and hard-cancel scoped worker & helper trees")
+    p_cancel.add_argument("run", type=Path)
+    p_cancel.add_argument("--action", choices=("PAUSE", "STOP"), default="PAUSE")
+    p_cancel.add_argument("--grace", type=float, default=5.0)
+    p_cancel.add_argument("--reason", default="Cancelled by user")
+    p_cancel.add_argument("--attempt-id", help="optional expected active attempt ID")
+    p_cancel.add_argument("--logical-only", action="store_true", help="stop dispatch without signalling live processes")
+
+    # checkpoint / rollback / register-file / land / workspace / gc
+    p_cp = sub.add_parser("checkpoint", help="capture manual checkpoint")
+    p_cp.add_argument("run", type=Path)
+    p_cp.add_argument("--unbaselined", action="append", default=[])
+
+    p_reg = sub.add_parser("register-file", help="register file for non-Git fallback workspace")
+    p_reg.add_argument("run", type=Path)
+    p_reg.add_argument("path", type=Path)
+
+    p_rb = sub.add_parser("rollback", help="recover or reset worktree to a checkpoint")
+    p_rb.add_argument("run", type=Path)
+    p_rb.add_argument("--to", required=True)
+    rb_mode = p_rb.add_mutually_exclusive_group()
+    rb_mode.add_argument("--apply", action="store_true")
+    rb_mode.add_argument("--dest", type=Path)
+
+    p_land = sub.add_parser("land", help="apply ONLY the accepted checkpoint SHA onto target branch")
+    p_land.add_argument("run", type=Path)
+    p_land.add_argument("--commit-msg")
+    p_land.add_argument("--sync-cmd")
+    p_land.add_argument("--clean", action="store_true")
+    p_land.add_argument("--dry-run", action="store_true")
+    p_land.add_argument("--retry-sync", action="store_true")
+
+    p_ws = sub.add_parser("workspace", help="manage workspace lifecycle").add_subparsers(dest="operation", required=True)
+    p_wsm = p_ws.add_parser("mark")
+    p_wsm.add_argument("run", type=Path)
+    p_wsm.add_argument("--status", required=True, choices=("merged", "archived"))
+    p_wsc = p_ws.add_parser("clean")
+    p_wsc.add_argument("run", type=Path)
+    p_wsc.add_argument("--force", action="store_true")
+
+    p_gc = sub.add_parser("gc", help="clean old merged/archived worktrees")
+    p_gc.add_argument("--older-than", type=int, required=True)
+
+    # verify
+    p_ver = sub.add_parser("verify", help="approve, waive, or run out-of-lock SHA-bound verification gates")
+    vsub = p_ver.add_subparsers(dest="vop", required=True)
+    p_va = vsub.add_parser("approve")
+    p_va.add_argument("run", type=Path)
+    p_va.add_argument("verify_id")
+    p_va.add_argument("--sha", required=True)
+    p_va.add_argument("--no-run", action="store_true", help="mark queued without immediately running synchronously")
+    p_vw = vsub.add_parser("waive")
+    p_vw.add_argument("run", type=Path)
+    p_vw.add_argument("verify_id")
+    p_vw.add_argument("--sha", required=True)
+    p_vw.add_argument("--reason", required=True)
+    p_vr = vsub.add_parser("run")
+    p_vr.add_argument("run", type=Path)
+    p_vr.add_argument("verify_id")
+
+    # helper
+    p_hlp = sub.add_parser("helper", help="spawn, wait, inspect, land, or kill depth-1 subagent helpers")
+    hsub = p_hlp.add_subparsers(dest="hop", required=True)
+    p_ha = hsub.add_parser("add")
+    p_ha.add_argument("run", type=Path)
+    p_ha.add_argument("--name", required=True)
+    p_ha.add_argument("--provider", required=True)
+    p_ha.add_argument("--model")
+    p_ha.add_argument("--cmd", dest="cmd_override")
+    p_ha.add_argument("--workspace", choices=("inherit", "worktree"), default="inherit")
+    p_ha.add_argument("--sandbox", choices=providers.SANDBOX_MODES)
+    p_ha.add_argument("--brief", help="subtask brief (or read from stdin)")
+
+    p_hs = hsub.add_parser("status")
+    p_hs.add_argument("run", type=Path)
+    p_hs.add_argument("--json", dest="as_json", action="store_true")
+
+    p_hw = hsub.add_parser("wait")
+    p_hw.add_argument("run", type=Path)
+    p_hw.add_argument("--names", help="comma-separated helper names (default: all)")
+    p_hw.add_argument("--timeout", type=int, default=600)
+
+    p_hd = hsub.add_parser("diff")
+    p_hd.add_argument("run", type=Path)
+    p_hd.add_argument("name")
+
+    p_hl = hsub.add_parser("land")
+    p_hl.add_argument("run", type=Path)
+    p_hl.add_argument("name")
+
+    p_hk = hsub.add_parser("kill")
+    p_hk.add_argument("run", type=Path)
+    p_hk.add_argument("name")
+    p_hk.add_argument("--remove-worktree", action="store_true")
+
+    # serve / demo
+    p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
+    p_srv.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
+    p_srv.add_argument("--port", type=int, default=8765)
+    p_srv.add_argument("--readonly", action="store_true", help="disable write actions even when scoped to a single run")
+
+    p_demo = sub.add_parser("demo", help="run zero-API-key offline end-to-end demo")
+    p_demo.add_argument("--keep", action="store_true", help="keep temporary demo repo/run directory after finish")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    runs_root = config.runs_root()
+    wt_root = config.worktree_root()
+
+    try:
+        if args.command == "providers":
+            provs = providers.load_providers()
+            if args.as_json:
+                print(json.dumps(provs, ensure_ascii=False, indent=2))
+            else:
+                print(f"{'PROVIDER':<12} {'CLI':<10} {'STATUS':<20} {'MODEL':<18} NOTES")
+                print("-" * 90)
+                for name, sp in sorted(provs.items()):
+                    print(f"{name:<12} {sp['cli'] or '-':<10} {sp['verification_status']:<20} {sp.get('default_model') or '-':<18} {sp['notes']}")
+            return 0
+
+        if args.command == "init":
+            brief = store.read_body()
+            extra_args = providers.validate_extra_args(args.worker_arg)
+            w_prov = args.worker if args.worker in providers.load_providers() else "generic"
+            w_spec = providers.get_provider(w_prov)
+            notifier = {"type": "manual"}
+            if args.agy_reviewer:
+                notifier = {"type": "antigravity", "target": str(args.agy_reviewer)}
+            elif args.notify_cmd:
+                notifier = {"type": "command", "cmd": args.notify_cmd}
+            participants = {
+                "worker": {
+                    "provider": w_prov,
+                    "model": args.worker_model or w_spec.get("default_model"),
+                    "cmd": args.worker_cmd,
+                    "capabilities": w_spec["capabilities"],
+                    "session_id": None,
+                },
+                "reviewer": {
+                    "provider": args.reviewer,
+                    "model": args.reviewer_model,
+                    "notifier": notifier,
+                    "session_id": None,
+                },
+            }
+            auto_cfg = None
+            if args.worker_cwd or args.worker_cmd or args.worker_arg or (args.worktree and w_prov != "manual"):
+                cwd = (args.repo or args.worker_cwd or Path.cwd()).resolve(strict=True)
+                auto_cfg = dict(
+                    cwd=str(cwd),
+                    provider=w_prov,
+                    model=args.worker_model or w_spec.get("default_model"),
+                    cmd=args.worker_cmd,
+                    sandbox=args.sandbox,
+                    args=extra_args,
+                )
+            run = store.init_run(
+                root=runs_root,
+                wt_root=wt_root,
+                brief=brief,
+                worker=args.worker,
+                reviewer=args.reviewer,
+                participants=participants,
+                runtime_config=auto_cfg,
+                limit=args.limit,
+                agy_reviewer=args.agy_reviewer,
+                verify_policy=args.verify_policy,
+                verify_cmd=args.verify_cmd,
+                verify_timeout=args.verify_timeout,
+                helper_policy=args.helper_policy,
+                max_helpers_concurrent=args.max_helpers_concurrent,
+                max_helpers_total=args.max_helpers_total,
+                helper_timeout=args.helper_timeout,
+                repo=args.repo,
+                worker_cwd=args.worker_cwd,
+                worktree=args.worktree,
+                from_head=args.from_head,
+                min_free_gib=args.min_free_gib,
+                scope_files=args.scope_file,
+            )
+            print(run)
+            return 0
+
+        if args.command == "ls":
+            data = observe.list_runs(runs_root, include_all=args.all)
+            print(json.dumps(data, ensure_ascii=False, indent=2) if args.as_json else observe.format_list(data))
+            return 0
+
+        if args.command == "status":
+            info = observe.run_detail(args.run, tail_n=args.tail) if args.detail else observe.run_status(args.run, tail_n=args.tail)
+            print(json.dumps(info, ensure_ascii=False, indent=2) if (args.as_json or args.detail) else observe.format_status(info))
+            return 0
+
+        if args.command == "tail":
+            try:
+                observe.tail_run(args.run, follow=args.follow, interval=args.interval, last_n=args.n)
+            except KeyboardInterrupt:
+                pass
+            return 0
+
+        if args.command == "show":
+            with store.locked(args.run):
+                st = store.load(args.run)
+                b = store.board(st)
+                if not (args.run / "board.md").exists() or (args.run / "board.md").read_text(encoding="utf-8") != b:
+                    store.atomic_write(args.run / "board.md", b)
+            print(json.dumps(store.snapshot(st, args.after), ensure_ascii=False))
+            return 0
+
+        if args.command == "post":
+            body = store.read_body()
+            res = store.post_event(
+                args.run,
+                actor=args.actor,
+                at=args.at,
+                kind=args.kind,
+                body=body,
+                red=args.red,
+                unbaselined=args.unbaselined,
+                kill=args.kill,
+                grace=args.grace,
+                expected_sha=args.expected_sha,
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+
+        if args.command == "wait":
+            _wait_gate(args.run, args.after, args.timeout)
+            return 0
+
+        if args.command == "daemon":
+            runtime.daemon(args.run.resolve(), timeout=args.timeout)
+            return 0
+
+        if args.command == "steer":
+            if args.clear:
+                res = store.steer_clear(args.run, args.clear)
+            else:
+                body = args.message if args.message is not None else store.read_body()
+                res = store.steer_add(args.run, body, resume=args.resume)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "cancel":
+            res = store.cancel_run(
+                args.run,
+                action=args.action,
+                grace=args.grace,
+                body=args.reason,
+                expected_attempt_id=args.attempt_id,
+                hard_kill=not args.logical_only,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "land":
+            with store.locked(args.run):
+                st = store.load(args.run)
+                res = checkpoint.land(
+                    args.run, st,
+                    commit_msg=args.commit_msg,
+                    sync_cmd=args.sync_cmd,
+                    do_clean=args.clean,
+                    dry_run=args.dry_run,
+                    retry_sync=args.retry_sync,
+                )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command in ("workspace", "checkpoint", "rollback", "register-file"):
+            with store.locked(args.run):
+                st = store.load(args.run)
+                ws = st.get("workspace")
+                if args.command == "register-file":
+                    if st["next"] == "closed":
+                        raise ValueError("Closed workspace")
+                    if not ws:
+                        scope = st.get("scope_root") or (st.get("config") or {}).get("cwd") or str(Path.cwd())
+                        ws = dict(mode="files", root=scope, lifecycle="active", updated=store.timestamp(), files={})
+                        st.update(workspace=ws, checkpoints=[])
+                    checkpoint.register(ws, args.path)
+                elif not ws:
+                    raise ValueError("Workspace required")
+                elif args.command == "checkpoint":
+                    dest, _ = checkpoint.capture(args.run, st, None, "", args.unbaselined)
+                    print(dest)
+                elif args.command == "rollback":
+                    out = checkpoint.rollback(args.run, st, to=args.to, apply=args.apply, dest=args.dest)
+                    if out:
+                        print(out)
+                elif args.operation == "mark":
+                    if ws["lifecycle"] not in ("accepted", "stopped", "archived", "merged"):
+                        raise ValueError("Close workspace before marking")
+                    ws.update(lifecycle=args.status, updated=store.timestamp())
+                else:
+                    checkpoint.clean(args.run, st, force=args.force)
+                store.commit(args.run, st)
+            return 0
+
+        if args.command == "gc":
+            if args.older_than < 0:
+                raise ValueError("--older-than must be nonnegative")
+            for f in runs_root.glob("*/state.json"):
+                with store.locked(f.parent):
+                    st = store.load(f.parent)
+                    ws = st.get("workspace", {})
+                    if ws.get("mode") != "git" or ws.get("lifecycle") not in ("merged", "archived", "cleaned"):
+                        continue
+                    age = datetime.now(timezone.utc) - datetime.fromisoformat(ws["updated"])
+                    if age.days >= args.older_than:
+                        try:
+                            checkpoint.clean(f.parent, st, force=False)
+                        except ValueError as exc:
+                            print(f"Skipped {f.parent}: {exc}", file=sys.stderr)
+                            continue
+                        store.commit(f.parent, st)
+            return 0
+
+        if args.command == "verify":
+            if args.vop == "approve":
+                res = store.verify_approve(args.run, args.verify_id, expected_sha=args.sha)
+                if not args.no_run and res.get("changed"):
+                    res["run_result"] = runtime.run_verification(args.run, args.verify_id)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.vop == "waive":
+                res = store.verify_waive(args.run, args.verify_id, expected_sha=args.sha, reason=args.reason)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.vop == "run":
+                res = runtime.run_verification(args.run, args.verify_id)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "helper":
+            if args.hop == "add":
+                brief = args.brief if args.brief is not None else store.read_body()
+                res = runtime.helper_add(
+                    args.run,
+                    name=args.name,
+                    provider_name=args.provider,
+                    brief=brief,
+                    workspace_mode=args.workspace,
+                    model=args.model,
+                    cmd_override=args.cmd_override,
+                    sandbox=args.sandbox,
+                    wt_root=wt_root,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.hop == "status":
+                with store.locked(args.run):
+                    st = store.load(args.run)
+                    runtime.reconcile_helpers(args.run, st)
+                    store.commit(args.run, st)
+                helpers = observe._summarize_helpers(st)
+                if args.as_json:
+                    print(json.dumps(helpers, ensure_ascii=False, indent=2))
+                else:
+                    for h in helpers:
+                        print(f"{h['name']:<16} {h['provider']:<10} {h['workspace_mode']:<9} {h['status']:<10} landed={h['landed']} files={len(h['files'])}")
+            elif args.hop == "wait":
+                names = [x.strip() for x in args.names.split(",") if x.strip()] if args.names else None
+                res = runtime.helper_wait(args.run, names=names, timeout=args.timeout)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.hop == "diff":
+                st = store.load(args.run)
+                h = (st.get("helpers") or {}).get(args.name)
+                if not h:
+                    raise ValueError(f"Unknown helper: {args.name}")
+                pp = h.get("patch_path")
+                print(Path(pp).read_text(encoding="utf-8", errors="replace") if pp and Path(pp).exists() else "(no patch)")
+            elif args.hop == "land":
+                with store.locked(args.run):
+                    st = store.load(args.run)
+                    h = (st.get("helpers") or {}).get(args.name)
+                    if not h:
+                        raise ValueError(f"Unknown helper: {args.name}")
+                    res = checkpoint.land_helper_patch(st, h)
+                    store.audit(st, "helper_landed", name=args.name, files=res["files"])
+                    store.commit(args.run, st)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.hop == "kill":
+                res = runtime.helper_kill(args.run, args.name, remove_worktree=args.remove_worktree)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "serve":
+            bound = args.run.resolve() if args.run else None
+            writable = (bound is not None) and (not args.readonly)
+            server.serve_forever(root=runs_root, bound_run=bound, writable=writable, port=args.port)
+            return 0
+
+        if args.command == "demo":
+            demo.run_demo(keep=args.keep)
+            return 0
+    except (ValueError, OSError, TimeoutError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
