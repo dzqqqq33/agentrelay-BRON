@@ -221,7 +221,10 @@
       badge.textContent = `Closed (${r.last_kind || 'closed'})`;
     }
 
-    $('rev-meta').textContent = `#${r.revision} · feedback ${r.used}/${r.limit}`;
+    const metaParts = [`#${r.revision}`, `feedback ${r.used}/${r.limit}`];
+    if (r.session_origin) metaParts.push(r.session_origin);
+    if (r.partner?.owner_id) metaParts.push(`partner:${r.partner.owner_id}`);
+    $('rev-meta').textContent = metaParts.join(' · ');
     $('brief-text').textContent = r.brief || '(no brief)';
 
     const issueEl = $('issue-box');
@@ -241,6 +244,13 @@
       ['Workspace', r.workspace ? `${r.workspace.mode}:${r.workspace.lifecycle}` : 'none'],
       ['Locked SHA', r.locked_sha ? r.locked_sha.slice(0, 8) : '-'],
     ];
+    if (r.session_origin) {
+      const src = r.forked_from_session || r.fork_from_session;
+      stats.push(['Session', src ? `${r.session_origin} ← ${src.slice(0, 8)}` : r.session_origin]);
+    }
+    if (r.partner?.owner_id) {
+      stats.push(['Partner', `${r.partner.owner_id} (${r.partner.kind || 'main'})`]);
+    }
     $('stats-grid').innerHTML = stats.map(([k, v]) =>
       `<div class="stat-box"><div class="stat-k">${esc(k)}</div><div class="stat-v mono">${esc(v)}</div></div>`
     ).join('');

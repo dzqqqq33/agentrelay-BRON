@@ -26,6 +26,19 @@ def runs_root() -> Path:
     return relay_home() / "runs"
 
 
+def partner_root() -> Path:
+    raw = os.environ.get("RELAY_PARTNER_ROOT")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if os.environ.get("RELAY_HOME"):
+        return relay_home()
+    raw_runs = os.environ.get("RELAY_ROOT")
+    if raw_runs:
+        p = Path(raw_runs).expanduser().resolve()
+        return p.parent if p.name == "runs" else p
+    return relay_home()
+
+
 def worktree_root() -> Path:
     raw = os.environ.get("RELAY_WORKTREE_ROOT")
     if raw:

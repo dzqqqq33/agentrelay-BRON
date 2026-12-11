@@ -373,6 +373,7 @@ def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
         )
     verifs = state.get("verifications", [])
     pending_verify = sum(1 for v in verifs if v.get("status") == "pending_approval")
+    wpart = (state.get("participants") or {}).get("worker") or {}
     return dict(
         id=state["id"],
         run=str(run_dir),
@@ -386,6 +387,11 @@ def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
         used=state.get("used", 0),
         limit=state.get("limit", 0),
         brief=brief_line,
+        session_id=wpart.get("session_id") or state.get("session_id"),
+        session_origin=wpart.get("session_origin"),
+        fork_from_session=wpart.get("fork_from_session"),
+        forked_from_session=wpart.get("forked_from_session"),
+        partner=state.get("partner"),
         latest_attempt=att_light,
         workspace=ws_light,
         helper_count=len(state.get("helpers", {})),
@@ -422,6 +428,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
             provider=latest_attempt.get("provider"),
             model=latest_attempt.get("model"),
             sandbox=latest_attempt.get("sandbox"),
+            session_mode=latest_attempt.get("session_mode"),
             status=latest_attempt["status"],
             pid=latest_attempt.get("pid"),
             scope_unit=latest_attempt.get("scope_unit"),
@@ -459,6 +466,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         if locked_sha
         else (checkpoints[-1] if checkpoints else None)
     )
+    wpart = (state.get("participants") or {}).get("worker") or {}
     return dict(
         id=state["id"],
         run=str(run_dir),
@@ -476,7 +484,11 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         issue=state.get("issue"),
         brief=brief_line,
         automatic=bool(state.get("config")),
-        session_id=state.get("session_id"),
+        session_id=wpart.get("session_id") or state.get("session_id"),
+        session_origin=wpart.get("session_origin"),
+        fork_from_session=wpart.get("fork_from_session"),
+        forked_from_session=wpart.get("forked_from_session"),
+        partner=state.get("partner"),
         attempt_count=len(attempts),
         latest_attempt=attempt_info,
         stream=stream_info,
@@ -596,6 +608,23 @@ def format_status(info: dict) -> str:
         f"Roles:    worker={info['worker']} | reviewer={info['reviewer']}",
         f"Brief:    {info['brief']}",
     ]
+    sess_bits = []
+    if info.get("session_origin"):
+        sess_bits.append(f"origin={info['session_origin']}")
+    if info.get("session_id"):
+        sess_bits.append(f"sid={info['session_id']}")
+    if info.get("fork_from_session"):
+        sess_bits.append(f"fork_from={info['fork_from_session']}")
+    if info.get("forked_from_session"):
+        sess_bits.append(f"forked_from={info['forked_from_session']}")
+    if sess_bits:
+        lines.append(f"Session:  {' | '.join(sess_bits)}")
+    if isinstance(info.get("partner"), dict):
+        pm = info["partner"]
+        lines.append(
+            f"Partner:  owner={pm.get('owner_id', '-')} | mode={pm.get('mode', '-')} | "
+            f"kind={pm.get('kind', '-')} | action={pm.get('action', '-')}"
+        )
     if info.get("issue"):
         lines.append(f"Issue:    {info['issue']}")
     if info.get("pending_steering_count"):

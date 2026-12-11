@@ -209,7 +209,15 @@ def gate(state: dict) -> int:
     return state["events"][-1]["seq"]
 
 
-def _build_worker_prompt(run: Path, state: dict, gate_seq: int, pending_steer: list[dict], stateless: bool) -> str:
+def _build_worker_prompt(
+    run: Path,
+    state: dict,
+    gate_seq: int,
+    pending_steer: list[dict],
+    stateless: bool,
+    *,
+    first_turn: bool = False,
+) -> str:
     relay_cmd = f"{sys.executable} -m agent_relay.cli"
     lines = [
         f"You are acting as the '{state['worker']}' worker for agent-relay run {run.name}.",
@@ -225,6 +233,33 @@ def _build_worker_prompt(run: Path, state: dict, gate_seq: int, pending_steer: l
             f"you may delegate parallel subtasks via `{relay_cmd} helper add {run} --name <n> --provider <p> "
             f"--workspace inherit|worktree --brief '...'`, wait with `helper wait`, and integrate with `helper land`."
         )
+    if first_turn:
+        pmeta = state.get("partner") or {}
+        handoff = pmeta.get("inherit_handoff") if isinstance(pmeta, dict) else None
+        backflows = pmeta.get("backflow_notes") if isinstance(pmeta, dict) else None
+        if handoff or backflows:
+            lines.append("")
+            lines.append("## Partner Context")
+            if isinstance(handoff, dict):
+                bits = [f"Inherited handoff from {handoff.get('from_owner_id') or 'previous owner'}"]
+                if handoff.get("from_session_id"):
+                    bits.append(f"previous_session={handoff['from_session_id']}")
+                if handoff.get("handoff_file"):
+                    bits.append(f"handoff_file={handoff['handoff_file']}")
+                lines.append("- " + " | ".join(bits))
+                if handoff.get("summary"):
+                    lines.append(f"- Handoff summary: {handoff['summary']}")
+            if backflows:
+                lines.append("Recent parallel fork summaries (backflow):")
+                for bf in backflows:
+                    if isinstance(bf, dict):
+                        ts = bf.get("time") or ""
+                        bsid = bf.get("session_id") or ""
+                        summ = bf.get("summary") or ""
+                        tag = f"[{ts} {bsid}]".strip() if (ts or bsid) else ""
+                        lines.append(f"- {tag} {summ}".strip())
+                    else:
+                        lines.append(f"- {bf}")
     if stateless:
         lines.extend(["", "## Current Board Context (Stateless Handoff)", board(state)[:8000]])
     if pending_steer:
@@ -240,18 +275,36 @@ def claim_attempt(run: Path, state: dict, role: str = "worker") -> dict:
     directory = run / "attempts" / aid
     directory.mkdir(parents=True, exist_ok=False)
     part = (state.get("participants") or {}).get(role) or {}
+    prov_name = part.get("provider") or (state.get("config") or {}).get("provider") or state.get("worker") or "codex"
+    try:
+        prov_spec = providers.get_provider(prov_name)
+    except ValueError:
+        prov_spec = providers.get_provider("generic")
+    can_resume = bool((prov_spec.get("capabilities") or {}).get("resume"))
+    raw_expected = part.get("session_id") or (state.get("session_id") if role == "worker" else None)
+    raw_fork_from = part.get("fork_from_session")
+    expected = raw_expected if can_resume else None
+    fork_from = raw_fork_from if not expected else None
+    if expected:
+        session_mode = "resume"
+    elif fork_from:
+        session_mode = "fork"
+    else:
+        session_mode = "new"
     attempt = dict(
         attempt_id=aid,
         gate_seq=gate(state),
         attempt_dir=str(directory),
         role=role,
-        provider=part.get("provider", state.get("worker")),
+        provider=prov_name,
         status="claimed",
         delivery="uncertain",
-        expected=part.get("session_id") or state.get("session_id"),
+        expected=expected,
+        fork_from=fork_from,
+        session_mode=session_mode,
     )
     state.setdefault("attempts", []).append(attempt)
-    audit(state, "dispatch", attempt_id=aid, role=role, provider=attempt["provider"])
+    audit(state, "dispatch", attempt_id=aid, role=role, provider=attempt["provider"], session_mode=session_mode)
     commit(run, state)
     return attempt
 
@@ -270,13 +323,22 @@ def launch_attempt(run: Path, aid: str) -> None:
         d = Path(a["attempt_dir"])
         cfg = state["config"]
         role = a["role"]
-        part = (state.get("participants") or {}).get(role) or {}
+        part = state.setdefault("participants", {}).setdefault(role, {})
         prov_name = part.get("provider") or cfg.get("provider") or "codex"
         prov_spec = providers.get_provider(prov_name)
         can_resume = bool(prov_spec["capabilities"].get("resume"))
         resume_sid = a["expected"] if (can_resume and a.get("expected")) else None
+        fork_sid = a.get("fork_from") if not resume_sid else None
         pending = pending_steering(state) if role == "worker" else []
-        prompt = _build_worker_prompt(run, state, a["gate_seq"], pending, stateless=not resume_sid)
+        first_turn = a["gate_seq"] == 1 and not state.get("checkpoints")
+        prompt = _build_worker_prompt(
+            run,
+            state,
+            a["gate_seq"],
+            pending,
+            stateless=not (resume_sid or fork_sid),
+            first_turn=first_turn,
+        )
         prompt_file = d / "prompt.md"
         final_file = d / "final.md"
         atomic_write(prompt_file, prompt)
@@ -295,6 +357,7 @@ def launch_attempt(run: Path, aid: str) -> None:
                 cmd_override=part.get("cmd") or cfg.get("cmd"),
                 extra_args=cfg.get("args") or [],
                 resume_session_id=resume_sid,
+                fork_from_session=fork_sid,
                 extra_env={
                     "RELAY_HELPER_DEPTH": "0",
                     "RELAY_ATTEMPT_ID": aid,
@@ -308,6 +371,11 @@ def launch_attempt(run: Path, aid: str) -> None:
             reason = f"Failed to start worker: {exc}"
             with (d / "stderr.log").open("a") as err:
                 print(config.redact_secrets(reason), file=err, flush=True)
+            if a.get("fork_from"):
+                part["last_failed_fork_from"] = a["fork_from"]
+                part["fork_from_session"] = None
+                part["session_id"] = None
+                state.pop("session_id", None)
             a.update(status="failed_to_start", delivery="failed", resumable=False, scope_unit=None)
             audit(state, "failed_to_start", attempt_id=aid, reason=config.redact_secrets(reason))
             escalate(state, config.redact_secrets(reason), d / "stderr.log")
@@ -325,6 +393,7 @@ def launch_attempt(run: Path, aid: str) -> None:
             stream_format=safe_meta["stream_format"],
             model=safe_meta["model"],
             sandbox=safe_meta["sandbox"],
+            forked=safe_meta.get("forked", False),
             launcher=os.getpid(),
             launcher_start=pid_identity(os.getpid()),
             started_at=timestamp(),
@@ -774,6 +843,40 @@ def run_verification(run: Path, verify_id: str) -> dict:
         return dict(v)
 
 
+def _sync_partner_after_attempt(run: Path, state: dict, part: dict, sid: str, smode: str) -> None:
+    pmeta = state.get("partner")
+    if not isinstance(pmeta, dict) or not pmeta.get("owner_id"):
+        return
+    from . import partner as partner_mod
+
+    p_root = Path(pmeta["partner_root"]) if pmeta.get("partner_root") else config.partner_root()
+    owner_id = str(pmeta["owner_id"])
+    kind = pmeta.get("kind") or ("fork" if smode == "fork" or part.get("session_origin") == "partner_fork" else "main")
+    try:
+        if smode == "fork" or kind == "fork":
+            partner_mod.record_launch(p_root, owner_id, kind="fork", session_id=sid)
+        elif smode == "new" and kind == "main":
+            partner_mod.record_launch(
+                p_root,
+                owner_id,
+                kind="main",
+                provider=part.get("provider"),
+                session_id=sid,
+                relay_run=str(Path(run).resolve()),
+            )
+    except (OSError, ValueError):
+        pass
+
+
+def _valid_session_str(sid) -> str | None:
+    if not isinstance(sid, str):
+        return None
+    s = sid.strip()
+    if not s or s.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return None
+    return s
+
+
 def reconcile(run: Path, state: dict) -> None:
     reconcile_helpers(run, state)
     for a in state.get("attempts", []):
@@ -784,19 +887,25 @@ def reconcile(run: Path, state: dict) -> None:
         reason = None
         evidence = d
         role = a.get("role", "worker")
-        part = (state.get("participants") or {}).get(role) or {}
+        part = state.setdefault("participants", {}).setdefault(role, {})
         prov_spec = providers.get_provider(part.get("provider") or (state.get("config") or {}).get("provider") or "codex")
         requires_sid = bool(prov_spec["capabilities"].get("resume") and prov_spec["protocol"] == "codex_exec")
+        smode = a.get("session_mode") or ("fork" if a.get("fork_from") else ("resume" if a.get("expected") else "new"))
 
         if receipt.exists():
             try:
                 r = json.loads(receipt.read_text(encoding="utf-8"))
                 if (r["attempt_id"], r["gate_seq"]) != (a["attempt_id"], a["gate_seq"]):
                     raise ValueError("Wrong receipt")
-                sid = r.get("session_id")
+                clean_sid = _valid_session_str(r.get("session_id"))
                 stream_err = r.get("stream_error")
                 if a.get("cancelled"):
                     a.update(status="cancelled", delivery="sent", exit_code=r["exit_code"], resumable=False)
+                    if smode == "fork" and a.get("fork_from"):
+                        part["last_failed_fork_from"] = a["fork_from"]
+                        part["fork_from_session"] = None
+                        part["session_id"] = None
+                        state.pop("session_id", None)
                 else:
                     if r["exit_code"] != 0:
                         reason = f"Worker exited {r['exit_code']}"
@@ -804,25 +913,70 @@ def reconcile(run: Path, state: dict) -> None:
                     elif stream_err:
                         reason = f"Provider error: {stream_err}"
                         evidence = d / "events.jsonl"
-                    elif requires_sid and (not isinstance(sid, str) or not sid or (a["expected"] and a["expected"] != sid)):
+                    elif smode == "fork":
+                        if not clean_sid or clean_sid == a.get("fork_from"):
+                            reason = "Fork failed: missing new session ID or reused parent session ID"
+                    elif smode == "resume":
+                        if (requires_sid or a.get("expected")) and (
+                            not clean_sid or (a.get("expected") and clean_sid != a["expected"])
+                        ):
+                            reason = "Missing or conflicting session ID"
+                    elif requires_sid and not clean_sid:
                         reason = "Missing or conflicting session ID"
+
                     if reason:
-                        part.pop("session_id", None)
+                        part["session_id"] = None
                         state.pop("session_id", None)
-                    elif sid:
-                        part["session_id"] = sid
-                        state["session_id"] = sid
-                    a.update(status="finished", delivery="sent", exit_code=r["exit_code"], resumable=reason is None and bool(sid))
+                        if smode == "fork":
+                            part["last_failed_fork_from"] = a.get("fork_from")
+                            part["fork_from_session"] = None
+                            a["fork_failed"] = True
+                    elif smode == "fork" and clean_sid:
+                        part["session_id"] = clean_sid
+                        state["session_id"] = clean_sid
+                        part["forked_from_session"] = a.get("fork_from")
+                        part["fork_from_session"] = None
+                        part["session_origin"] = "partner_fork"
+                        a["resolved_session_id"] = clean_sid
+                        _sync_partner_after_attempt(run, state, part, clean_sid, smode)
+                    elif smode == "resume" and clean_sid:
+                        part["session_id"] = clean_sid
+                        state["session_id"] = clean_sid
+                        a["resolved_session_id"] = clean_sid
+                    elif clean_sid:
+                        part["session_id"] = clean_sid
+                        state["session_id"] = clean_sid
+                        if not part.get("session_origin"):
+                            part["session_origin"] = "relay_new"
+                        a["resolved_session_id"] = clean_sid
+                        _sync_partner_after_attempt(run, state, part, clean_sid, smode)
+
+                    a.update(
+                        status="finished",
+                        delivery="sent",
+                        exit_code=r["exit_code"],
+                        resumable=reason is None and bool(clean_sid),
+                    )
                     if gate(state) == a["gate_seq"]:
                         reason = reason or f"Worker exited {r['exit_code']} without advancing gate"
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 reason = f"Invalid receipt: {exc}"
                 a["status"] = "uncertain"
+                if smode == "fork" and a.get("fork_from"):
+                    part["last_failed_fork_from"] = a["fork_from"]
+                    part["fork_from_session"] = None
+                    part["session_id"] = None
+                    state.pop("session_id", None)
         elif a["status"] == "running" and a.get("launcher_start") and pid_identity(a.get("launcher")) == a["launcher_start"]:
             continue
         else:
             a["status"] = "uncertain"
             reason = "Uncertain dispatch or missing launcher receipt"
+            if smode == "fork" and a.get("fork_from"):
+                part["last_failed_fork_from"] = a["fork_from"]
+                part["fork_from_session"] = None
+                part["session_id"] = None
+                state.pop("session_id", None)
         audit(state, "reconciled", attempt_id=a["attempt_id"], reason=reason)
         if reason and state["next"] not in ("user", "closed"):
             escalate(state, reason, evidence)

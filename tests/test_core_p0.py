@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -45,7 +44,7 @@ class CoreP0Test(unittest.TestCase):
         )
 
     def test_accept_and_land_locked_to_reviewed_sha_despite_later_manual_checkpoint(self):
-        """Astra R1 Bug #1: manual checkpoint B created after READY_FOR_REVIEW A must NEVER be landed."""
+        """Reviewer check #1: manual checkpoint B created after READY_FOR_REVIEW A must NEVER be landed."""
         run = self._new_run()
         wt = Path(store.load(run)["workspace"]["worktree_path"])
         (wt / "app.py").write_text("VAL = 2  # reviewed A\n", encoding="utf-8")
@@ -92,7 +91,7 @@ class CoreP0Test(unittest.TestCase):
         self.assertEqual(landed["files"], ["app.py"])
 
     def test_land_sync_failure_preserves_merged_and_allows_retry_sync(self):
-        """Astra R1 Bug #2: commit succeeds then --sync-cmd fails -> state is merged & --retry-sync succeeds."""
+        """Reviewer check #2: commit succeeds then --sync-cmd fails -> state is merged & --retry-sync succeeds."""
         run = self._new_run()
         wt = Path(store.load(run)["workspace"]["worktree_path"])
         (wt / "app.py").write_text("VAL = 3\n", encoding="utf-8")
@@ -126,7 +125,7 @@ class CoreP0Test(unittest.TestCase):
         self.assertEqual(store.load(run)["workspace"]["sync_status"], "ok")
 
     def test_land_crash_recovery_after_commit_before_state_update(self):
-        """Astra R3 check: if crash occurs after git commit before state.json marks merged, rerun recovers cleanly."""
+        """Crash recovery check: if crash occurs after git commit before state.json marks merged, rerun recovers cleanly."""
         run = self._new_run()
         wt = Path(store.load(run)["workspace"]["worktree_path"])
         (wt / "app.py").write_text("VAL = 7\n", encoding="utf-8")
@@ -154,7 +153,7 @@ class CoreP0Test(unittest.TestCase):
         self.assertEqual(store.load(run)["workspace"]["lifecycle"], "cleaned")
 
     def test_observe_bounded_reads_and_offset_cache(self):
-        """Astra R1 Bug #3: _read_bounded reads only max_bytes and second poll reads 0 bytes."""
+        """Reviewer check #3: _read_bounded reads only max_bytes and second poll reads 0 bytes."""
         big = self.base / "big.patch"
         big.write_bytes(b"a" * (400 * 1024))
         res = observe._read_bounded(big, max_bytes=1024)
@@ -195,16 +194,32 @@ class CoreP0Test(unittest.TestCase):
             self.assertEqual(res["status"], "unknown")
 
     def test_secret_sanitization_and_repo_privacy_audit(self):
-        env = config.sanitize_env_for_verify({"PATH": "/usr/bin", "DEEPSEEK_API_KEY": "sk-secret123456789012", "SAFE": "1"})
+        fake_key = "sk-" + "secret123456789012"
+        env = config.sanitize_env_for_verify({"PATH": "/usr/bin", "DEEPSEEK_API_KEY": fake_key, "SAFE": "1"})
         self.assertNotIn("DEEPSEEK_API_KEY", env)
         self.assertEqual(env["SAFE"], "1")
-        self.assertNotIn("sk-secret", config.redact_secrets("key=sk-secret123456789012"))
+        self.assertNotIn("sk-secret", config.redact_secrets("key=" + fake_key))
 
         repo_root = Path(__file__).resolve().parents[1]
-        for rel in subprocess.check_output(["git", "-C", str(repo_root), "ls-files"], text=True).splitlines():
-            if rel in (".github/workflows/ci.yml", "tests/test_core_p0.py"):
-                continue
-            txt = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
-            self.assertIsNone(re.search(r"sk-[A-Za-z0-9_-]{20,}", txt), f"Raw API key leaked in {rel}")
-            self.assertNotIn("127.0.0.1:37900", txt, f"Private proxy leaked in {rel}")
-            self.assertNotIn("/dat/workspace/", txt, f"Private path leaked in {rel}")
+        audit_script = repo_root / "scripts" / "check_sanitization.py"
+        proc = subprocess.run(
+            [sys.executable, str(audit_script), "--repo-root", str(repo_root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        # Verify audit script catches synthetic secret & personal path leaks
+        bad_file = self.base / "synthetic_leak.txt"
+        bad_file.write_text(
+            "token=" + "sk-" + "a" * 24 + "\n" + "path=/" + "home" + "/exampleuser/project\n",
+            encoding="utf-8",
+        )
+        bad_proc = subprocess.run(
+            [sys.executable, str(audit_script), str(bad_file)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("raw API key", bad_proc.stderr)
+        self.assertIn("hardcoded personal home path", bad_proc.stderr)

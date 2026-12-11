@@ -24,7 +24,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
         "default_model": None,
         "env": {},
         "secret_env_map": {},
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": True, "stream_json": True, "tool_use": True},
         "verification_status": "verified",
         "notes": "OpenAI Codex CLI (`codex exec --json`).",
     },
@@ -35,7 +35,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
         "default_model": None,
         "env": {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
         "secret_env_map": {},
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": True, "stream_json": True, "tool_use": True},
         "verification_status": "verified",
         "notes": "Anthropic Claude Code CLI (`claude -p --setting-sources \"\" --output-format stream-json`).",
     },
@@ -53,7 +53,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
             "ANTHROPIC_AUTH_TOKEN": "DEEPSEEK_API_KEY",
             "ANTHROPIC_API_KEY": "DEEPSEEK_API_KEY",
         },
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": True, "stream_json": True, "tool_use": True},
         "verification_status": "verified",
         "notes": "DeepSeek via Claude Code Anthropic-compatible endpoint (`DEEPSEEK_API_KEY`).",
     },
@@ -74,7 +74,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
             "ANTHROPIC_AUTH_TOKEN": "ZHIPU_API_KEY",
             "ANTHROPIC_API_KEY": "ZHIPU_API_KEY",
         },
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": True, "stream_json": True, "tool_use": True},
         "verification_status": "example_unverified",
         "notes": "Zhipu GLM via Claude Code Anthropic-compatible endpoint (`ZHIPU_API_KEY`); example config pending live check.",
     },
@@ -92,7 +92,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
             "ANTHROPIC_AUTH_TOKEN": "MOONSHOT_API_KEY",
             "ANTHROPIC_API_KEY": "MOONSHOT_API_KEY",
         },
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": True, "stream_json": True, "tool_use": True},
         "verification_status": "example_unverified",
         "notes": "Moonshot Kimi via Claude Code Anthropic-compatible endpoint (`MOONSHOT_API_KEY`); example config pending live check.",
     },
@@ -103,7 +103,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
         "default_model": None,
         "env": {},
         "secret_env_map": {},
-        "capabilities": {"resume": True, "stream_json": True, "tool_use": True},
+        "capabilities": {"resume": True, "fork": False, "stream_json": True, "tool_use": True},
         "verification_status": "example_unverified",
         "notes": "Google Gemini CLI (`gemini -p ... -o stream-json`).",
     },
@@ -114,7 +114,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
         "default_model": None,
         "env": {},
         "secret_env_map": {},
-        "capabilities": {"resume": False, "stream_json": False, "tool_use": True},
+        "capabilities": {"resume": False, "fork": False, "stream_json": False, "tool_use": True},
         "verification_status": "verified",
         "notes": "Any custom command (stateless context handoff via prompt file & env vars).",
     },
@@ -125,7 +125,7 @@ BUILTIN_PROVIDERS: dict[str, dict] = {
         "default_model": None,
         "env": {},
         "secret_env_map": {},
-        "capabilities": {"resume": False, "stream_json": False, "tool_use": False},
+        "capabilities": {"resume": False, "fork": False, "stream_json": False, "tool_use": False},
         "verification_status": "verified",
         "notes": "Human or external session posting directly via CLI.",
     },
@@ -146,6 +146,8 @@ def load_providers() -> dict[str, dict]:
                 for sub in ("env", "secret_env_map", "capabilities"):
                     if isinstance(spec.get(sub), dict):
                         base.setdefault(sub, {}).update(spec[sub])
+                base.setdefault("capabilities", {}).setdefault("fork", False)
+                base["capabilities"].setdefault("resume", False)
                 merged[name] = base
         except (OSError, ValueError):
             pass
@@ -159,10 +161,23 @@ def get_provider(name: str) -> dict:
     return providers[name]
 
 
+def validate_session_id(value: str | None, label: str = "session_id") -> str | None:
+    """Validate an explicit session ID: reject empty strings, whitespace/control chars, or '-' prefix."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty string")
+    if value.startswith("-"):
+        raise ValueError(f"Invalid {label} {value!r}: must not start with '-'")
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"Invalid {label} {value!r}: must not contain whitespace or control characters")
+    return value
+
+
 def validate_extra_args(args: list[str]) -> list[str]:
     if not args:
         return []
-    forbidden = {"--resume", "--fork", "--ephemeral", "--last", "--all"}
+    forbidden = {"--resume", "--fork", "--fork-session", "--ephemeral", "--last", "--all"}
     for item in args:
         if item in forbidden:
             raise ValueError(f"Managed flag {item!r} cannot be passed via --worker-arg")
@@ -182,13 +197,23 @@ def build_launch_spec(
     cmd_override: str | None = None,
     extra_args: list[str] | None = None,
     resume_session_id: str | None = None,
+    fork_from_session: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str], dict]:
     """Return (argv, child_env, safe_meta). Secrets live ONLY in child_env, never in argv/safe_meta."""
     if sandbox not in SANDBOX_MODES:
         raise ValueError(f"Invalid sandbox mode {sandbox!r} (expected one of {SANDBOX_MODES})")
+    resume_session_id = validate_session_id(resume_session_id, label="resume_session_id")
+    fork_from_session = validate_session_id(fork_from_session, label="fork_from_session")
+    if resume_session_id is not None and fork_from_session is not None:
+        raise ValueError("resume_session_id and fork_from_session are mutually exclusive")
     spec = get_provider(provider_name)
     protocol = spec["protocol"]
+    caps = spec.get("capabilities") or {}
+    if fork_from_session is not None and not caps.get("fork", False):
+        raise ValueError(f"Provider {provider_name!r} (protocol={protocol}) does not support native session fork")
+    if resume_session_id is not None and not caps.get("resume", False):
+        raise ValueError(f"Provider {provider_name!r} (protocol={protocol}) does not support native session resume")
     exe = cmd_override or spec["cli"]
     if not exe:
         raise ValueError(f"Provider {provider_name!r} requires --worker-cmd / cli executable")
@@ -227,22 +252,26 @@ def build_launch_spec(
     )
 
     if protocol == "codex_exec":
-        argv = [exe, "exec"]
-        if resume_session_id:
-            argv.extend(["resume", resume_session_id])
+        sandbox_args: list[str] = []
         if sandbox == "danger":
-            argv.extend(["-c", 'sandbox_mode="danger-full-access"'])
+            sandbox_args.extend(["-c", 'sandbox_mode="danger-full-access"'])
         elif sandbox == "safe":
-            argv.extend(["-c", 'sandbox_mode="read-only"'])
+            sandbox_args.extend(["-c", 'sandbox_mode="read-only"'])
         else:
-            argv.extend(["-c", 'sandbox_mode="workspace-write"'])
+            sandbox_args.extend(["-c", 'sandbox_mode="workspace-write"'])
             roots_json = json.dumps([str(cwd), str(run_dir)])
-            argv.extend(["-c", f"sandbox_workspace_write.writable_roots={roots_json}"])
-        argv.append("--skip-git-repo-check")
+            sandbox_args.extend(["-c", f"sandbox_workspace_write.writable_roots={roots_json}"])
+        opts = [*sandbox_args, "--skip-git-repo-check"]
         if eff_model:
-            argv.extend(["-m", eff_model])
-        argv.extend(extra)
-        argv.extend(["--json", "-o", str(final_file), prompt])
+            opts.extend(["-m", eff_model])
+        opts.extend(extra)
+        opts.extend(["--json", "-o", str(final_file)])
+        if fork_from_session:
+            argv = [exe, "exec", "fork", *opts, fork_from_session, prompt]
+        elif resume_session_id:
+            argv = [exe, "exec", "resume", *opts, resume_session_id, prompt]
+        else:
+            argv = [exe, "exec", *opts, prompt]
     elif protocol == "anthropic_messages":
         argv = [exe, "-p", "--setting-sources", "", "--output-format", "stream-json", "--verbose"]
         argv.extend(["--add-dir", str(run_dir)])
@@ -254,7 +283,9 @@ def build_launch_spec(
             argv.extend(["--permission-mode", "acceptEdits", "--allowedTools", "Bash,Edit,Read,Write,Glob,Grep"])
         if eff_model:
             argv.extend(["--model", eff_model])
-        if resume_session_id:
+        if fork_from_session:
+            argv.extend(["--resume", fork_from_session, "--fork-session"])
+        elif resume_session_id:
             argv.extend(["--resume", resume_session_id])
         argv.extend(extra)
         argv.append(prompt)
@@ -284,8 +315,10 @@ def build_launch_spec(
         stream_format=spec["stream_format"],
         model=eff_model,
         sandbox=sandbox,
-        capabilities=spec["capabilities"],
+        capabilities=caps,
         resumed=bool(resume_session_id),
+        forked=bool(fork_from_session),
+        fork_from=fork_from_session,
     )
     return argv, child_env, safe_meta
 

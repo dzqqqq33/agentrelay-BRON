@@ -102,6 +102,21 @@ def board(state: dict) -> str:
     ]
     if state.get("issue"):
         parts.append(f"ISSUE: {state['issue']}")
+    wpart = (state.get("participants") or {}).get("worker") or {}
+    sess_bits = []
+    if wpart.get("session_origin"):
+        sess_bits.append(f"origin={wpart['session_origin']}")
+    if wpart.get("session_id"):
+        sess_bits.append(f"sid={wpart['session_id']}")
+    if wpart.get("fork_from_session"):
+        sess_bits.append(f"fork_from={wpart['fork_from_session']}")
+    if wpart.get("forked_from_session"):
+        sess_bits.append(f"forked_from={wpart['forked_from_session']}")
+    if isinstance(state.get("partner"), dict):
+        pm = state["partner"]
+        sess_bits.append(f"partner={pm.get('owner_id', '-')}({pm.get('kind', 'main')})")
+    if sess_bits:
+        parts.append("Session: " + " · ".join(sess_bits))
     queued = pending_steering(state)
     if queued:
         lines = [f"Queued steering ({len(queued)}):"]
@@ -184,6 +199,30 @@ def _record_idempotency(state: dict, request_id: str | None, result: dict) -> No
             cache.pop(old_key, None)
 
 
+def _sync_partner_on_close(run: Path, state: dict) -> None:
+    pmeta = state.get("partner")
+    if not isinstance(pmeta, dict) or not pmeta.get("owner_id"):
+        return
+    from . import config, partner as partner_mod
+
+    p_root = Path(pmeta["partner_root"]) if pmeta.get("partner_root") else config.partner_root()
+    wpart = (state.get("participants") or {}).get("worker") or {}
+    sid = wpart.get("session_id") or state.get("session_id")
+    if not isinstance(sid, str) or not sid.strip() or sid.startswith("-"):
+        sid = None
+    kind = pmeta.get("kind") or ("fork" if wpart.get("session_origin") == "partner_fork" else "main")
+    try:
+        partner_mod.record_finish(
+            p_root,
+            str(pmeta["owner_id"]),
+            kind=kind,
+            session_id=sid,
+            relay_run=str(Path(run).resolve()),
+        )
+    except (OSError, ValueError):
+        pass
+
+
 def init_run(
     *,
     root: Path,
@@ -208,6 +247,7 @@ def init_run(
     from_head: bool = False,
     min_free_gib: float = 1.0,
     scope_files: list[str] | None = None,
+    partner: dict | None = None,
 ) -> Path:
     from . import checkpoint
 
@@ -221,6 +261,13 @@ def init_run(
         raise ValueError(f"Invalid --helper-policy: {helper_policy}")
 
     brief = bounded_text(brief)
+    parts_copy = json.loads(json.dumps(participants)) if isinstance(participants, dict) else {}
+    wpart = parts_copy.get("worker")
+    if isinstance(wpart, dict):
+        wpart.setdefault("session_id", None)
+        wpart.setdefault("fork_from_session", None)
+        wpart.setdefault("forked_from_session", None)
+        wpart.setdefault("session_origin", None)
     run = root / str(uuid4())
     run.mkdir(parents=True, mode=0o700)
     state = dict(
@@ -229,7 +276,7 @@ def init_run(
         worker=worker,
         reviewer=reviewer,
         agy_reviewer=agy_reviewer,
-        participants=participants,
+        participants=parts_copy,
         limit=limit,
         used=0,
         next="worker",
@@ -254,6 +301,10 @@ def init_run(
         runtime_log=[],
         idempotency={},
     )
+    if isinstance(wpart, dict) and wpart.get("session_id"):
+        state["session_id"] = wpart["session_id"]
+    if partner is not None:
+        state["partner"] = partner
     if runtime_config:
         state.update(config=runtime_config, attempts=[])
     else:
@@ -305,6 +356,7 @@ def post_event(
         raise ValueError("--kill applies only to PAUSE or STOP")
     to_kill_attempts = []
     to_kill_helpers = []
+    closed_state = None
     with locked(run):
         state = load(run)
         cached = _check_idempotency(state, request_id)
@@ -440,6 +492,8 @@ def post_event(
         if state.get("config"):
             result["running"] = [a["pid"] for a in state.get("attempts", []) if a["status"] == "running"]
         _record_idempotency(state, request_id, result)
+        if target == "closed" and state.get("partner"):
+            closed_state = json.loads(json.dumps(state))
         commit(run, state)
 
     if to_kill_attempts or to_kill_helpers:
@@ -462,6 +516,8 @@ def post_event(
             commit(run, state)
         result["cancelled"] = cancelled
         result["cancelled_helpers"] = cancelled_helpers
+    if closed_state is not None:
+        _sync_partner_on_close(run, closed_state)
     return result
 
 
@@ -479,6 +535,7 @@ def cancel_run(
 
     to_kill_attempts = []
     to_kill_helpers = []
+    closed_state = None
     with locked(run):
         state = load(run)
         cached = _check_idempotency(state, request_id)
@@ -514,6 +571,8 @@ def cancel_run(
                     to_kill_helpers.append(dict(h))
         rev = state["events"][-1]["seq"]
         nxt = state["next"]
+        if transitioned and nxt == "closed" and state.get("partner"):
+            closed_state = json.loads(json.dumps(state))
         commit(run, state)
 
     cancelled = [runtime.terminate_process(a, grace=grace) for a in to_kill_attempts] if hard_kill else []
@@ -544,6 +603,8 @@ def cancel_run(
             audit(state, "hard_cancel", attempts=cancelled, helpers=cancelled_helpers)
         _record_idempotency(state, request_id, result)
         commit(run, state)
+    if closed_state is not None:
+        _sync_partner_on_close(run, closed_state)
     return result
 
 

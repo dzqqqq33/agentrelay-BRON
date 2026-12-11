@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, checkpoint, config, demo, observe, providers, runtime, server, store
+from . import __version__, checkpoint, config, demo, observe, partner, providers, runtime, server, store
 
 
 def _wait_gate(run: Path, after: int, timeout: int) -> None:
@@ -44,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--worker-cwd", type=Path)
     p_init.add_argument("--worker-cmd", help="override executable for worker provider")
     p_init.add_argument("--worker-arg", action="append", default=[])
+    p_init.add_argument("--worker-session", help="resume an existing worker session ID on Turn 1")
+    p_init.add_argument("--fork-session", help="fork a source worker session ID into a new child session on Turn 1")
+    p_init.add_argument("--partner", help="owner ID for automatic 1:1 long-lived partner session binding")
+    p_init.add_argument("--partner-mode", choices=("relay", "debate"), default="relay",
+                        help="partner resolution mode when --partner is set (default: relay)")
     p_init.add_argument("--repo", type=Path)
     p_init.add_argument("--worktree", action="store_true")
     p_init.add_argument("--from-head", action="store_true")
@@ -206,6 +211,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("name")
     p_hk.add_argument("--remove-worktree", action="store_true")
 
+    # partner (1:1 long-lived partner session store)
+    p_partner_root = argparse.ArgumentParser(add_help=False)
+    p_partner_root.add_argument("--root", dest="partner_root", type=Path,
+                                help="override partner store root directory (default: RELAY_PARTNER_ROOT / RELAY_HOME)")
+    p_part = sub.add_parser("partner", help="manage 1:1 long-lived partner session bindings, forks, and handoffs")
+    psub = p_part.add_subparsers(dest="pop", required=True)
+
+    p_pres = psub.add_parser("resolve", parents=[p_partner_root], help="resolve resume/fork/new/handoff action for an owner")
+    p_pres.add_argument("owner_id")
+    p_pres.add_argument("--mode", choices=partner.RESOLVE_MODES, default="relay")
+    p_pres.add_argument("--provider")
+    p_pres.add_argument("--json", dest="as_json", action="store_true")
+
+    p_pshow = psub.add_parser("show", parents=[p_partner_root], help="show partner record and live busy state")
+    p_pshow.add_argument("owner_id")
+    p_pshow.add_argument("--json", dest="as_json", action="store_true")
+
+    p_plaunch = psub.add_parser("record-launch", parents=[p_partner_root], help="record a main or fork session launch")
+    p_plaunch.add_argument("owner_id")
+    p_plaunch.add_argument("--kind", choices=partner.LAUNCH_KINDS, default="main")
+    p_plaunch.add_argument("--provider")
+    p_plaunch.add_argument("--session-id")
+    p_plaunch.add_argument("--relay-run")
+    p_plaunch.add_argument("--task-ref")
+    p_plaunch.add_argument("--pid", type=int)
+    p_plaunch.add_argument("--status-file")
+    p_plaunch.add_argument("--consume-handoff", action="store_true")
+    p_plaunch.add_argument("--consume-backflow", action="store_true")
+
+    p_pfin = psub.add_parser("record-finish", parents=[p_partner_root], help="record completion of a main or fork session")
+    p_pfin.add_argument("owner_id")
+    p_pfin.add_argument("--kind", choices=partner.LAUNCH_KINDS, default="main")
+    p_pfin.add_argument("--session-id")
+    p_pfin.add_argument("--relay-run")
+    p_pfin.add_argument("--task-ref")
+    p_pfin.add_argument("--backflow")
+    p_pfin.add_argument("--clear-active", action="store_true")
+
+    p_phand = psub.add_parser("prepare-handoff", parents=[p_partner_root], help="prepare lazy handoff from old owner to new owner")
+    p_phand.add_argument("--old-owner", required=True)
+    p_phand.add_argument("--new-owner", required=True)
+    p_phand.add_argument("--summary")
+    p_phand.add_argument("--handoff-file")
+    p_phand.add_argument("--provider")
+
+    p_prst = psub.add_parser("reset", parents=[p_partner_root], help="reset primary partner binding while preserving fork history")
+    p_prst.add_argument("owner_id")
+    p_prst.add_argument("--clear-handoff", action="store_true")
+
+    p_pforks = psub.add_parser("list-forks", parents=[p_partner_root], help="list disposable fork sessions (all_forks - all_primaries)")
+    p_pforks.add_argument("--owner", dest="owner_id")
+    p_pforks.add_argument("--json", dest="as_json", action="store_true")
+
     # serve / demo
     p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
     p_srv.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
@@ -229,17 +287,107 @@ def main(argv: list[str] | None = None) -> int:
             if args.as_json:
                 print(json.dumps(provs, ensure_ascii=False, indent=2))
             else:
-                print(f"{'PROVIDER':<12} {'CLI':<10} {'STATUS':<20} {'MODEL':<18} NOTES")
-                print("-" * 90)
+                print(f"{'PROVIDER':<12} {'CLI':<10} {'RESUME':<7} {'FORK':<6} {'STATUS':<20} {'MODEL':<18} NOTES")
+                print("-" * 105)
                 for name, sp in sorted(provs.items()):
-                    print(f"{name:<12} {sp['cli'] or '-':<10} {sp['verification_status']:<20} {sp.get('default_model') or '-':<18} {sp['notes']}")
+                    caps = sp.get("capabilities") or {}
+                    res_s = "yes" if caps.get("resume") else "no"
+                    frk_s = "yes" if caps.get("fork") else "no"
+                    print(
+                        f"{name:<12} {sp['cli'] or '-':<10} {res_s:<7} {frk_s:<6} "
+                        f"{sp['verification_status']:<20} {sp.get('default_model') or '-':<18} {sp['notes']}"
+                    )
             return 0
 
         if args.command == "init":
-            brief = store.read_body()
             extra_args = providers.validate_extra_args(args.worker_arg)
             w_prov = args.worker if args.worker in providers.load_providers() else "generic"
             w_spec = providers.get_provider(w_prov)
+            w_caps = w_spec.get("capabilities") or {}
+            worker_session = providers.validate_session_id(args.worker_session, label="--worker-session")
+            fork_from_session = providers.validate_session_id(args.fork_session, label="--fork-session")
+            if worker_session is not None and fork_from_session is not None:
+                raise ValueError("--worker-session and --fork-session are mutually exclusive")
+            if worker_session is not None and not w_caps.get("resume", False):
+                raise ValueError(f"Provider {w_prov!r} does not support native session resume (--worker-session)")
+            if fork_from_session is not None and not w_caps.get("fork", False):
+                raise ValueError(f"Provider {w_prov!r} does not support native session fork (--fork-session)")
+
+            brief = store.read_body()
+            p_root = config.partner_root()
+            session_origin = None
+            partner_meta = None
+            partner_kind = "main"
+            consume_handoff = False
+            consume_backflow = False
+            if args.partner:
+                if worker_session is None and fork_from_session is None:
+                    decision = partner.resolve_partner(
+                        p_root,
+                        args.partner,
+                        mode=args.partner_mode,
+                        provider=w_prov,
+                    )
+                    action = decision["action"]
+                    reason = decision["reason"]
+                    inherit_handoff = None
+                    backflow_notes = []
+                    if action == "resume":
+                        worker_session = decision["session_id"]
+                        session_origin = "partner_resume"
+                        partner_kind = "main"
+                        backflow_notes = decision["pending_backflow"]
+                        consume_backflow = bool(backflow_notes)
+                    elif action == "fork":
+                        fork_from_session = decision["fork_from_session"]
+                        session_origin = "partner_fork"
+                        partner_kind = "fork"
+                    elif action == "new_with_handoff":
+                        session_origin = "relay_new"
+                        partner_kind = "main"
+                        inherit_handoff = decision["inherit_handoff"]
+                        consume_handoff = True
+                    else:
+                        session_origin = "relay_new"
+                        if reason == "provider_no_fork_fallback" or decision.get("busy") or args.partner_mode == "debate":
+                            partner_kind = "fork"
+                        else:
+                            partner_kind = "main"
+                    partner_meta = {
+                        "owner_id": args.partner,
+                        "mode": args.partner_mode,
+                        "kind": partner_kind,
+                        "action": action,
+                        "reason": reason,
+                        "partner_root": str(p_root),
+                        "inherit_handoff": inherit_handoff,
+                        "backflow_notes": backflow_notes,
+                        "steer_hint": decision.get("steer_hint"),
+                    }
+                else:
+                    if worker_session is not None:
+                        session_origin = "partner_resume"
+                        partner_kind = "main"
+                    else:
+                        session_origin = "partner_fork"
+                        partner_kind = "fork"
+                    partner_meta = {
+                        "owner_id": args.partner,
+                        "mode": args.partner_mode,
+                        "kind": partner_kind,
+                        "action": "resume" if worker_session else "fork",
+                        "reason": "explicit_flag",
+                        "partner_root": str(p_root),
+                        "inherit_handoff": None,
+                        "backflow_notes": [],
+                        "steer_hint": None,
+                    }
+            else:
+                if worker_session is not None:
+                    session_origin = "partner_resume"
+                elif fork_from_session is not None:
+                    session_origin = "partner_fork"
+
             notifier = {"type": "manual"}
             if args.agy_reviewer:
                 notifier = {"type": "antigravity", "target": str(args.agy_reviewer)}
@@ -250,8 +398,11 @@ def main(argv: list[str] | None = None) -> int:
                     "provider": w_prov,
                     "model": args.worker_model or w_spec.get("default_model"),
                     "cmd": args.worker_cmd,
-                    "capabilities": w_spec["capabilities"],
-                    "session_id": None,
+                    "capabilities": w_caps,
+                    "session_id": worker_session,
+                    "fork_from_session": fork_from_session,
+                    "forked_from_session": None,
+                    "session_origin": session_origin,
                 },
                 "reviewer": {
                     "provider": args.reviewer,
@@ -261,7 +412,8 @@ def main(argv: list[str] | None = None) -> int:
                 },
             }
             auto_cfg = None
-            if args.worker_cwd or args.worker_cmd or args.worker_arg or (args.worktree and w_prov != "manual"):
+            has_session_binding = bool(args.worker_session or args.fork_session or args.partner)
+            if args.worker_cwd or args.worker_cmd or args.worker_arg or ((args.worktree or has_session_binding) and w_prov != "manual"):
                 cwd = (args.repo or args.worker_cwd or Path.cwd()).resolve(strict=True)
                 auto_cfg = dict(
                     cwd=str(cwd),
@@ -294,7 +446,19 @@ def main(argv: list[str] | None = None) -> int:
                 from_head=args.from_head,
                 min_free_gib=args.min_free_gib,
                 scope_files=args.scope_file,
+                partner=partner_meta,
             )
+            if args.partner:
+                partner.record_launch(
+                    p_root,
+                    args.partner,
+                    kind=partner_kind,
+                    provider=w_prov,
+                    session_id=worker_session if partner_kind == "main" else None,
+                    relay_run=str(run.resolve()) if partner_kind == "main" else None,
+                    consume_handoff=consume_handoff,
+                    consume_backflow=consume_backflow,
+                )
             print(run)
             return 0
 
@@ -497,6 +661,55 @@ def main(argv: list[str] | None = None) -> int:
             elif args.hop == "kill":
                 res = runtime.helper_kill(args.run, args.name, remove_worktree=args.remove_worktree)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "partner":
+            p_root = args.partner_root.expanduser().resolve() if args.partner_root else config.partner_root()
+            if args.pop == "resolve":
+                res = partner.resolve_partner(p_root, args.owner_id, mode=args.mode, provider=args.provider)
+            elif args.pop == "show":
+                res = partner.show_partner(p_root, args.owner_id)
+            elif args.pop == "record-launch":
+                res = partner.record_launch(
+                    p_root,
+                    args.owner_id,
+                    kind=args.kind,
+                    provider=args.provider,
+                    session_id=args.session_id,
+                    relay_run=args.relay_run,
+                    task_ref=args.task_ref,
+                    pid=args.pid,
+                    status_file=args.status_file,
+                    consume_handoff=args.consume_handoff,
+                    consume_backflow=args.consume_backflow,
+                )
+            elif args.pop == "record-finish":
+                res = partner.record_finish(
+                    p_root,
+                    args.owner_id,
+                    kind=args.kind,
+                    session_id=args.session_id,
+                    relay_run=args.relay_run,
+                    task_ref=args.task_ref,
+                    backflow=args.backflow,
+                    clear_active=args.clear_active,
+                )
+            elif args.pop == "prepare-handoff":
+                res = partner.prepare_handoff(
+                    p_root,
+                    old_owner=args.old_owner,
+                    new_owner=args.new_owner,
+                    summary=args.summary,
+                    handoff_file=args.handoff_file,
+                    provider=args.provider,
+                )
+            elif args.pop == "reset":
+                res = partner.reset_partner(p_root, args.owner_id, clear_handoff=args.clear_handoff)
+            elif args.pop == "list-forks":
+                res = partner.list_forks(p_root, owner_id=args.owner_id)
+            else:
+                raise ValueError(f"Unknown partner subcommand: {args.pop}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "serve":

@@ -1,6 +1,6 @@
 # `agent-relay`
 
-> Lightweight, file-backed, Git-worktree relay protocol for cooperating local CLI coding agents — with depth-1 cross-vendor subagent helpers, permission-gated verification, non-interrupting soft-steering, and a zero-token web UI.
+> Lightweight, file-backed, Git-worktree relay protocol for cooperating local CLI coding agents — with 1:1 long-lived partner session binding, native session forking, depth-1 cross-vendor subagent helpers, permission-gated verification, non-interrupting soft-steering, and a zero-token web UI.
 
 **Python core has zero third-party runtime dependencies** (pure stdlib, Python 3.10+). **Observability consumes zero LLM tokens.**
 
@@ -11,11 +11,25 @@
 Most multi-agent frameworks force you into a database, cloud platform, or single-vendor desktop shell. `agent-relay` takes the Unix route for developers who already use local CLI coding agents (**Codex CLI**, **Claude Code**, **DeepSeek**, **GLM**, **Kimi**, **Gemini CLI**, or custom CLIs):
 
 1. **Single-source-of-truth file board (`state.json` + `board.md`)**: `flock` + atomic write + optimistic `--at <rev>` locking. Any agent can crash or exit and humans can inspect or take over cleanly from the terminal.
-2. **SHA-locked Git worktree isolation & crash-safe landing**: Every `READY_FOR_REVIEW` captures an immutable checkpoint SHA; `ACCEPT` and `relay land` strictly lock onto that exact reviewed SHA (immune to stray manual checkpoints or post-commit sync crashes).
-3. **Depth-1 cross-vendor subagent helpers (`relay helper`)**: A lead worker can spawn parallel read-only (`inherit`) or write-isolated (`worktree`) helpers using **any provider/model** (e.g., Codex delegating tests to DeepSeek/GLM/Kimi for speedup and code-style diversity), wait without burning LLM turns, preview diffs, and cleanly land helper patches into its own worktree before delivering once to the reviewer.
-4. **Permission-gated verification (`--verify-policy off | ask | auto`)**: Runs deterministic tests (`pytest`, `ruff`, `tsc`) **outside the board lock** in a detached temp worktree on the locked delivery SHA with all model API keys stripped. Stale SHA results can never satisfy `ACCEPT` for a newer delivery.
-5. **Non-interrupting soft-steering (`relay steer`)**: Queue mid-run guidance (`queued -> injected -> addressed`) without killing the active agent; reviewers cannot silently `ACCEPT` past unaddressed user steering.
-6. **Zero-token standalone Web UI (`relay serve`)**: Pure-stdlib loopback server sharing a vendor-agnostic HTML/CSS/JS dashboard (plus an optional Antigravity Sidecar integration under `integrations/antigravity/`).
+2. **1:1 long-lived partner binding & native session forking (`relay partner`, `--partner`, `--worker-session`, `--fork-session`)**: Bind each host conversation/workspace to one persistent partner session with busy/idle protection across active workers AND open review gates, automatic fork isolation for side-tracks and double-blind debates, backflow summaries into the next idle resume, and lazy cross-session handoffs.
+3. **SHA-locked Git worktree isolation & crash-safe landing**: Every `READY_FOR_REVIEW` captures an immutable checkpoint SHA; `ACCEPT` and `relay land` strictly lock onto that exact reviewed SHA (immune to stray manual checkpoints or post-commit sync crashes).
+4. **Depth-1 cross-vendor subagent helpers (`relay helper`)**: A lead worker can spawn parallel read-only (`inherit`) or write-isolated (`worktree`) helpers using **any provider/model** (e.g., Codex delegating tests to DeepSeek/GLM/Kimi for speedup and code-style diversity), wait without burning LLM turns, preview diffs, and cleanly land helper patches into its own worktree before delivering once to the reviewer.
+5. **Permission-gated verification (`--verify-policy off | ask | auto`)**: Runs deterministic tests (`pytest`, `ruff`, `tsc`) **outside the board lock** in a detached temp worktree on the locked delivery SHA with all model API keys stripped. Stale SHA results can never satisfy `ACCEPT` for a newer delivery.
+6. **Non-interrupting soft-steering (`relay steer`)**: Queue mid-run guidance (`queued -> injected -> addressed`) without killing the active agent; reviewers cannot silently `ACCEPT` past unaddressed user steering.
+7. **Zero-token standalone Web UI (`relay serve`)**: Pure-stdlib loopback server sharing a vendor-agnostic HTML/CSS/JS dashboard (plus an optional Antigravity side-pane plugin under `integrations/antigravity/`).
+
+---
+
+## When to Use `agent-relay`
+
+| Scenario | Recommended Mode | Why |
+| --- | --- | --- |
+| Collaborative analysis, joint debugging, build-and-review loops, or gated verification | **`agent-relay` (default)** | Ordered `--at <rev>` gates, SHA-locked worktrees, `steer` soft-steering, zero-token live observability, and automatic `--partner` session reuse. |
+| Structured cross-model debate (logic, design, or methodology disagreement) | **R1 Double-Blind → `agent-relay`** ([`cross-model-debate`](skills/cross-model-debate/SKILL.md)) | `relay partner resolve --mode debate` isolates Peer R1 in a fork so R1 stays blind; substantive conflicts then move onto an `agent-relay` board (`--worker-session <r1_peer_sid>`) and backflow conclusions to the main partner. |
+| Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Minimal overhead; still coordinate with `relay partner resolve / record-launch / record-finish` so concurrent dispatches never corrupt the primary partner session. |
+| Homogeneous same-platform parallel subtasks | **Host-native subagents** (or `relay helper` inside a relay run) | Fast fan-out inside one vendor; use `relay helper` when a relay worker needs cross-vendor or Git-worktree-isolated depth-1 helpers. |
+
+See [docs/workflows.md](docs/workflows.md) for the complete routing guide, partner state machine, and end-to-end CLI recipes.
 
 ---
 
@@ -61,19 +75,66 @@ relay land "$RUN" --commit-msg "feat: implement feature X" --clean
 
 ---
 
+## Partner Binding & Session Seeding Quickstart
+
+Maintain one persistent 1:1 worker partner per host session (`<owner_id>`) without risking concurrent session corruption:
+
+```bash
+# Option A (Automatic): let `relay init --partner` resolve new/resume/fork,
+# backfill the Turn 1 session ID, inject handoff/backflow context, and unlock on close.
+RUN=$(relay init \
+  --worker codex --reviewer manual \
+  --partner workspace-alpha \
+  --worktree --repo /path/to/your/repo \
+  <<< "Investigate failing integration test and propose minimal fix.")
+relay daemon "$RUN"
+
+# While RUN is still open (active worker OR open reviewer/user gate),
+# starting an independent branch with `--partner workspace-alpha` automatically
+# forks an isolated child session instead of corrupting the primary partner!
+# (For same-topic updates, inspect `steer_hint` and use `relay steer "$RUN" ...`.)
+
+# Isolated double-blind debate R1 (always forks when supported, never pollutes primary):
+DEBATE_DECISION=$(relay partner resolve workspace-alpha --mode debate --provider codex --json)
+
+# Manual / external dispatch integration & backflow:
+relay partner resolve workspace-alpha --mode dispatch --provider codex --json
+relay partner record-launch workspace-alpha --kind main --provider codex --task-ref job-42 --pid 12345
+relay partner record-finish workspace-alpha --kind fork --session-id <fork_sid> \
+  --backflow "Fork verified migration order; safe to reuse schema v2."
+
+# Lazy cross-session handoff (summarizes old partner in <=4k chars; new partner starts only when needed):
+relay partner prepare-handoff \
+  --old-owner workspace-alpha \
+  --new-owner workspace-beta \
+  --summary "Core invariants and open items..." \
+  --handoff-file /path/to/handoff.md
+
+# Explicit one-off session seeding (never target an interactive IDE/terminal session!):
+relay init --worker codex --worker-session <existing_sid> --worktree --repo /path/to/your/repo <<< "..."
+relay init --worker claude --fork-session <source_sid> --worktree --repo /path/to/your/repo <<< "..."
+
+# Safe fork hygiene (always computes `selected_forks - all_primaries` globally):
+relay partner list-forks --json
+```
+
+---
+
 ## Provider & Chinese Model Support Matrix
 
 Run `relay providers` to inspect active profiles (customizable via `~/.agent-relay/providers.toml`; see [configs/providers.example.toml](configs/providers.example.toml)). Secrets are injected **only** into the target child process environment and never persisted to `state.json`, `argv`, or logs.
 
-| Provider | CLI / Protocol | Key Env Var | Status (2026-12-11) |
-| --- | --- | --- | --- |
-| `codex` | `codex exec --json` | Codex CLI auth | Verified |
-| `claude` | `claude -p --setting-sources "" --output-format stream-json` | `ANTHROPIC_API_KEY` | Verified |
-| `deepseek` | Claude Code → `https://api.deepseek.com/anthropic` (`deepseek-chat`) | `DEEPSEEK_API_KEY` | Verified (live edit + tool call + revise + redeliver) |
-| `glm` | Claude Code → `https://open.bigmodel.cn/api/anthropic` (`glm-4.7`) | `ZHIPU_API_KEY` | Example config (unverified on CI) |
-| `kimi` | Claude Code → `https://api.moonshot.cn/anthropic` (`kimi-k2-thinking`) | `MOONSHOT_API_KEY` | Example config (unverified on CI) |
-| `gemini` | `gemini -p ... -o stream-json` | Gemini CLI auth | Example config (unverified on CI) |
-| `generic` | Any custom CLI (`--worker-cmd`, stateless context handoff) | Custom | Verified |
+| Provider | CLI / Protocol | Key Env Var | Resume | Fork | Status (2026-12-11) |
+| --- | --- | --- | --- | --- | --- |
+| `codex` | `codex exec --json` | Codex CLI auth | Yes | Yes (`exec fork`) | Verified |
+| `claude` | `claude -p --setting-sources "" --output-format stream-json` | `ANTHROPIC_API_KEY` | Yes | Yes (`--fork-session`) | Verified |
+| `deepseek` | Claude Code → `https://api.deepseek.com/anthropic` (`deepseek-chat`) | `DEEPSEEK_API_KEY` | Yes | Yes (`--fork-session`) | Verified (live edit + tool call + revise + redeliver) |
+| `glm` | Claude Code → `https://open.bigmodel.cn/api/anthropic` (`glm-4.7`) | `ZHIPU_API_KEY` | Yes | Yes (`--fork-session`) | Example config (unverified on CI) |
+| `kimi` | Claude Code → `https://api.moonshot.cn/anthropic` (`kimi-k2-thinking`) | `MOONSHOT_API_KEY` | Yes | Yes (`--fork-session`) | Example config (unverified on CI) |
+| `gemini` | `gemini -p ... -o stream-json` | Gemini CLI auth | Yes | No (falls back to `new`) | Example config (unverified on CI) |
+| `generic` | Any custom CLI (`--worker-cmd`, stateless context handoff) | Custom | No | No | Verified |
+
+Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles leaving `fork = false`) automatically fall back to `action="new"` (`reason="provider_no_fork_fallback"`) when `relay partner resolve` requests an isolated fork, while explicit `relay init --fork-session` fast-fails cleanly.
 
 ---
 
@@ -81,12 +142,26 @@ Run `relay providers` to inspect active profiles (customizable via `~/.agent-rel
 
 | Capability | Linux (with user `systemd`) | Linux (no systemd) / macOS |
 | --- | --- | --- |
-| Board state, worktree checkpoints, helpers, verify, `relay serve` | Full | Full (macOS skips `/proc/self/mountinfo` gracefully) |
-| Hard-cancel (`relay cancel`) | Whole process tree via `systemd-run --user --scope` | Best-effort `start_new_session` + `killpg` (honestly reported; detached grandchildren may survive) |
+| Board state, partner binding, worktree checkpoints, helpers, verify, `relay serve` | Full | Full (macOS skips `/proc/self/mountinfo` gracefully) |
+| Hard-cancel (`relay cancel`) | Whole local process tree via `systemd-run --user --scope` | Best-effort `start_new_session` + `killpg` (honestly reported; detached grandchildren may survive) |
 | Liveness detection | 3-state (`alive` / `exited` / `unknown`) | 3-state via `ps` / `os.kill(pid, 0)` |
 
 - **Default sandbox**: `workspace-write` (never `danger-full-access` unless you explicitly pass `--sandbox danger`).
 - **`--verify-policy auto` caution**: Only use `auto` on trusted local repositories; for untrusted code, use `ask` (inspect diff first) or `off`.
 - **`relay serve` security**: Loopback `127.0.0.1` only, strict `Host` & same-origin `Origin` checks, one-time bootstrap URL exchanged for an in-memory `X-Relay-Token`, `409 Conflict` on stale gate/SHA edits, and `request_id` idempotency.
+- **Interactive session safety**: Never point `--worker-session` or provider `--resume` at an interactive IDE/terminal session the user is actively chatting in.
 
-See [PROTOCOL.md](PROTOCOL.md) for the authoritative protocol specification.
+---
+
+## Documentation & Skills Navigation
+
+- **Protocol specification**: [PROTOCOL.md](PROTOCOL.md) — authoritative state machine, SHA-locking, session seeding/forking, and partner binding invariants.
+- **Workflows & state machine guide**: [docs/workflows.md](docs/workflows.md) — mode selection matrix, complete `relay partner` state machine, and 4 end-to-end CLI workflows.
+- **Host & worker skills**:
+  - [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) — full Coordinator + Worker skill (default routing, 1:1 partner binding, review gates, worktrees, verification, and landing).
+  - [skills/cross-model-debate/SKILL.md](skills/cross-model-debate/SKILL.md) — structured cross-model debate (R1 double-blind fork → `agent-relay` conflict convergence → backflow, plus optional 3-round symmetric and single-round critique modes).
+  - [skills/CLAUDE.md](skills/CLAUDE.md) — concise worker discipline guide for Claude Code and Anthropic-compatible providers.
+- **Antigravity native side-pane integration**:
+  - [integrations/antigravity/README.md](integrations/antigravity/README.md) — setup, best-fit scenarios, plugin boundaries, env vars, and `--agy-reviewer` / `--notify-cmd` wiring.
+  - [integrations/antigravity/skills/relay-panel/SKILL.md](integrations/antigravity/skills/relay-panel/SKILL.md) — Antigravity host skill for opening the zero-token `relay-panel` side pane.
+- **Provider templates**: [configs/providers.example.toml](configs/providers.example.toml).
