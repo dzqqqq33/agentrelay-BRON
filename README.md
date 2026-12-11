@@ -33,14 +33,41 @@ See [docs/workflows.md](docs/workflows.md) for the complete routing guide, partn
 
 ---
 
-## 30-Second Quickstart (Zero API Keys Required)
+## 30-Second Quickstart (Zero API Keys & Zero Environment Setup)
+
+`agent-relay` requires **only Python 3.10+ (pure stdlib)** — whether you use a virtualenv, `pip`, `pipx`, `uv`, or no package manager at all is completely up to you.
+
+### Option 1: Zero-Install Direct Run (Fastest — no `venv` or `pip` needed)
+
+```bash
+./bin/relay demo
+
+# Optional: expose `relay` globally on your PATH (symlink-safe on Linux & macOS)
+mkdir -p ~/.local/bin && ln -s "$(pwd)/bin/relay" ~/.local/bin/relay
+```
+
+`./bin/relay` automatically propagates `PYTHONPATH` to worker and helper subprocesses, so `python3 -m agent_relay.cli ...` works inside sub-agents even without `pip install`.
+
+### Option 2: Optional Package Install (if you prefer `pip` / `venv` / `pipx` / `uv`)
 
 ```bash
 pip install -e .
 relay demo
 ```
 
+> **Note (Ubuntu / Debian PEP 668)**: If your system Python blocks global `pip install` (`externally-managed-environment`), either use your preferred `venv` / `pipx` / `uv` or simply skip installation and run `./bin/relay` directly.
+
 `relay demo` spins up a temporary local Git repo and exercises the full loop offline in ~2 seconds: parallel `inherit` + `worktree` helpers, soft-steering, `READY_FOR_REVIEW` → `REVISE` → v2 delivery, `--verify-policy ask` approval + out-of-lock execution, SHA-locked `ACCEPT`, and `relay land --clean`.
+
+### Install Skills (3-Line Cheat Sheet)
+
+Symlink (or `cp -r`) `skills/agent-relay` and `skills/cross-model-debate` into your host CLI's skills folder:
+
+```bash
+mkdir -p ~/.gemini/config/skills && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.gemini/config/skills/  # Antigravity
+mkdir -p ~/.codex/skills         && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.codex/skills/          # Codex CLI
+mkdir -p ~/.claude/skills        && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.claude/skills/         # Claude Code
+```
 
 ---
 
@@ -61,9 +88,9 @@ RUN=$(relay init \
 relay daemon "$RUN" &
 
 # 3. Open the zero-token interactive web dashboard (default writable for a single run)
-relay serve "$RUN"
+relay serve "$RUN" --open
 # Or read-only overview of all active runs & cross-worktree overlaps:
-relay serve
+relay serve --open
 
 # 4. Queue non-interrupting guidance mid-run (or use the web dashboard)
 relay steer "$RUN" "Preserve backward compatibility for existing CLI flags."
@@ -72,6 +99,15 @@ relay steer "$RUN" "Preserve backward compatibility for existing CLI flags."
 relay verify approve "$RUN" v-1 --sha <checkpoint_sha>
 relay land "$RUN" --commit-msg "feat: implement feature X" --clean
 ```
+
+### Local vs. Remote `relay serve`
+
+- **Local machine (macOS / Linux desktop)**: Run `relay serve "$RUN" --open` to bind `127.0.0.1` and open the one-time bootstrap URL directly in your default browser — **no port forwarding needed**.
+- **Remote SSH host**: Run `relay serve "$RUN"` on the remote host, forward the printed loopback port from your local machine, and open the one-time URL locally:
+  ```bash
+  ssh -N -L <port>:127.0.0.1:<port> <host>
+  ```
+- **Automatic port fallback**: When `--port` is omitted, `relay serve` tries `8765` and automatically switches to an available loopback port if `8765` is busy (pass `--port 0` to pick any free port directly; passing an explicit `--port <N>` fails loudly if `<N>` is occupied).
 
 ---
 
@@ -150,6 +186,17 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 - **`--verify-policy auto` caution**: Only use `auto` on trusted local repositories; for untrusted code, use `ask` (inspect diff first) or `off`.
 - **`relay serve` security**: Loopback `127.0.0.1` only, strict `Host` & same-origin `Origin` checks, one-time bootstrap URL exchanged for an in-memory `X-Relay-Token`, `409 Conflict` on stale gate/SHA edits, and `request_id` idempotency.
 - **Interactive session safety**: Never point `--worker-session` or provider `--resume` at an interactive IDE/terminal session the user is actively chatting in.
+
+---
+
+## Troubleshooting
+
+- **Codex `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` on restricted Linux hosts (Docker, HPC clusters, AppArmor/userns restrictions)**:
+  Codex's default `workspace-write` sandbox uses Bubblewrap (`bwrap`) network/user namespaces, which may be blocked inside unprivileged containers or hardened kernels. Pass `--sandbox danger` to `relay init` on those hosts:
+  ```bash
+  relay init --worker codex --sandbox danger --worktree --repo /path/to/your/repo --verify-policy ask ...
+  ```
+  Even with `--sandbox danger`, edits remain isolated inside the `--worktree`, deterministic tests stay gated behind `--verify-policy ask`, and `relay land` strictly applies only the reviewed, SHA-locked checkpoint.
 
 ---
 

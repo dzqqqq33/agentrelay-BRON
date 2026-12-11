@@ -267,7 +267,18 @@ def build_parser() -> argparse.ArgumentParser:
     # serve / demo
     p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
     p_srv.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
-    p_srv.add_argument("--port", type=int, default=8765)
+    p_srv.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="loopback port (default: 8765, auto-switches to a free port if 8765 is in use; 0 picks any free port)",
+    )
+    p_srv.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="open the one-time dashboard URL in the local default browser once bound",
+    )
     p_srv.add_argument("--readonly", action="store_true", help="disable write actions even when scoped to a single run")
 
     p_demo = sub.add_parser("demo", help="run zero-API-key offline end-to-end demo")
@@ -715,7 +726,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             bound = args.run.resolve() if args.run else None
             writable = (bound is not None) and (not args.readonly)
-            server.serve_forever(root=runs_root, bound_run=bound, writable=writable, port=args.port)
+            server.serve_forever(
+                root=runs_root,
+                bound_run=bound,
+                writable=writable,
+                port=args.port,
+                open_browser=args.open_browser,
+            )
             return 0
 
         if args.command == "demo":

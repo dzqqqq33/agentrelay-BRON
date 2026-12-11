@@ -1,15 +1,20 @@
 """Pure-stdlib loopback HTTP server (`relay serve [RUN]`) with Host/Origin/token & 409 conflict guards."""
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import sys
 from threading import Thread
 from urllib.parse import parse_qs, urlparse
+import webbrowser
 
 from . import config, observe, runtime, store
 
+DEFAULT_PORT = 8765
 RUN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -26,6 +31,7 @@ class RelayServerState:
         self.writable = bool(writable and self.bound_run is not None)
         self.host = host
         self.port = port
+        self.fallback_from_port: int | None = None
         self.bootstrap_code = secrets.token_urlsafe(32)
         self.bootstrap_consumed = False
         self.session_token = secrets.token_urlsafe(32)
@@ -283,25 +289,86 @@ def make_handler(srv_state: RelayServerState):
     return Handler
 
 
-def create_server(*, root: Path | None = None, bound_run: Path | None = None, writable: bool = True, port: int = 8765):
+def _has_local_browser_env() -> bool:
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return bool(
+        os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("BROWSER")
+        or os.environ.get("WSL_DISTRO_NAME")
+    )
+
+
+def _open_local_browser(url: str) -> bool:
+    if not _has_local_browser_env():
+        return False
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
+def create_server(
+    *,
+    root: Path | None = None,
+    bound_run: Path | None = None,
+    writable: bool = True,
+    port: int | None = None,
+):
     host = "127.0.0.1"
     eff_root = (root or config.runs_root()).resolve()
-    srv_state = RelayServerState(root=eff_root, bound_run=bound_run, writable=writable, host=host, port=port)
-    httpd = ThreadingHTTPServer((host, port), make_handler(srv_state))
+    requested_default = port is None
+    target_port = DEFAULT_PORT if requested_default else int(port)
+    if not (0 <= target_port <= 65535):
+        raise ValueError(f"Invalid port {target_port}: expected 0..65535")
+    srv_state = RelayServerState(root=eff_root, bound_run=bound_run, writable=writable, host=host, port=target_port)
+    handler_cls = make_handler(srv_state)
+    fallback_from: int | None = None
+    try:
+        httpd = ThreadingHTTPServer((host, target_port), handler_cls)
+    except OSError as exc:
+        if requested_default and (exc.errno in (errno.EADDRINUSE, errno.EACCES) or exc.errno is None):
+            fallback_from = target_port
+            httpd = ThreadingHTTPServer((host, 0), handler_cls)
+        else:
+            raise
     srv_state.port = httpd.server_address[1]
+    srv_state.fallback_from_port = fallback_from
     return httpd, srv_state
 
 
-def serve_forever(*, root: Path | None = None, bound_run: Path | None = None, writable: bool = True, port: int = 8765):
+def serve_forever(
+    *,
+    root: Path | None = None,
+    bound_run: Path | None = None,
+    writable: bool = True,
+    port: int | None = None,
+    open_browser: bool = False,
+):
     httpd, srv_state = create_server(root=root, bound_run=bound_run, writable=writable, port=port)
     mode_label = "WRITABLE (scoped to run)" if srv_state.writable else "READ-ONLY"
     url = f"http://127.0.0.1:{srv_state.port}/?bootstrap={srv_state.bootstrap_code}"
     print(f"agent-relay web dashboard [{mode_label}]", flush=True)
-    print(f"Open once in your browser: {url}", flush=True)
+    if srv_state.fallback_from_port is not None:
+        print(
+            f"Port {srv_state.fallback_from_port} is in use; switched to available loopback port {srv_state.port}.",
+            flush=True,
+        )
+    print(f"Local browser (open once): {url}", flush=True)
+    print(f"Remote SSH tunnel: ssh -N -L {srv_state.port}:127.0.0.1:{srv_state.port} <host>", flush=True)
     if srv_state.bound_run:
         print(f"Bound run: {srv_state.bound_run}", flush=True)
     else:
         print(f"Overview root: {srv_state.root} (pass a specific RUN path to enable interactive controls)", flush=True)
+    if open_browser:
+        if not _open_local_browser(url):
+            print(
+                "Could not open a local browser automatically; copy and open the URL above manually.",
+                flush=True,
+            )
+    else:
+        print("Tip: pass --open to open this URL in your local browser automatically.", flush=True)
     print("Press Ctrl-C to stop.", flush=True)
     try:
         httpd.serve_forever()

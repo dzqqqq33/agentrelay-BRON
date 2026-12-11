@@ -135,3 +135,156 @@ class ProvidersRuntimeTest(unittest.TestCase):
         self.assertEqual(info["session_id"], "sid-1")
         parsed = observe.parse_events(ev)
         self.assertEqual(len(parsed["errors"]), 1)
+
+    def test_worktree_workspace_write_includes_git_common_dir_and_tmpdir(self):
+        run = store.init_run(
+            root=self.runs,
+            wt_root=self.trees,
+            brief="worktree sandbox check",
+            worker="codex",
+            reviewer="manual",
+            participants={"worker": {"provider": "codex"}, "reviewer": {"provider": "manual"}},
+            runtime_config={"cwd": str(self.repo), "provider": "codex", "sandbox": "workspace-write", "args": []},
+            repo=self.repo,
+            worktree=True,
+            min_free_gib=0.0,
+        )
+        state = store.load(run)
+        wt = Path(state["workspace"]["worktree_path"])
+        repo_git = (self.repo / ".git").resolve()
+        tmp_dir = str(config.temp_dir())
+        missing_dir = self.base / "does-not-exist"
+
+        # runtime._extra_writable_roots resolves git common dir for git worktrees and stays safe for non-Git workspaces
+        extra_roots = runtime._extra_writable_roots(state, wt)
+        self.assertIn(repo_git, extra_roots)
+        non_git = self.base / "plain_dir"
+        non_git.mkdir()
+        self.assertEqual(runtime._extra_writable_roots({"workspace": {"mode": "files", "root": str(non_git)}}, non_git), [])
+
+        def _extract_codex_roots(argv: list[str]) -> list[str]:
+            prefix = "sandbox_workspace_write.writable_roots="
+            for item in argv:
+                if item.startswith(prefix):
+                    return json.loads(item[len(prefix):])
+            self.fail(f"writable_roots not found in argv: {argv}")
+
+        # 1) Codex with explicit extra_writable_roots (including duplicate & non-existent entries)
+        argv_explicit, _, _ = providers.build_launch_spec(
+            provider_name="codex",
+            prompt="hello",
+            prompt_file=self.base / "p.md",
+            final_file=self.base / "f.md",
+            run_dir=run,
+            cwd=wt,
+            sandbox="workspace-write",
+            extra_writable_roots=[repo_git, missing_dir, wt],
+        )
+        roots_explicit = _extract_codex_roots(argv_explicit)
+        self.assertEqual(roots_explicit[:3], [str(wt), str(run), tmp_dir])
+        self.assertIn(str(repo_git), roots_explicit)
+        self.assertNotIn(str(missing_dir), roots_explicit)
+        self.assertEqual(len(roots_explicit), len(set(roots_explicit)))
+
+        # 2) Codex without extra_writable_roots still auto-detects repo/.git from worktree .git file
+        argv_auto, _, _ = providers.build_launch_spec(
+            provider_name="codex",
+            prompt="hello",
+            prompt_file=self.base / "p.md",
+            final_file=self.base / "f.md",
+            run_dir=run,
+            cwd=wt,
+            sandbox="workspace-write",
+        )
+        roots_auto = _extract_codex_roots(argv_auto)
+        self.assertEqual(roots_auto[:3], [str(wt), str(run), tmp_dir])
+        self.assertIn(str(repo_git), roots_auto)
+        self.assertEqual(len(roots_auto), len(set(roots_auto)))
+
+        # 3) Claude & DeepSeek include --add-dir for run_dir and repo/.git in workspace-write (deduped)
+        def _extract_add_dirs(argv: list[str]) -> list[str]:
+            return [argv[i + 1] for i, tok in enumerate(argv) if tok == "--add-dir"]
+
+        fake_key = "sk-" + "testfake" * 3
+        old_key = os.environ.get("DEEPSEEK_API_KEY")
+        os.environ["DEEPSEEK_API_KEY"] = fake_key
+        try:
+            for prov in ("claude", "deepseek"):
+                argv_a, _, _ = providers.build_launch_spec(
+                    provider_name=prov,
+                    prompt="hello",
+                    prompt_file=self.base / "p.md",
+                    final_file=self.base / "f.md",
+                    run_dir=run,
+                    cwd=wt,
+                    sandbox="workspace-write",
+                    extra_writable_roots=[repo_git, run, missing_dir],
+                )
+                add_dirs = _extract_add_dirs(argv_a)
+                self.assertIn(str(run), add_dirs)
+                self.assertIn(str(repo_git), add_dirs)
+                self.assertNotIn(str(missing_dir), add_dirs)
+                self.assertEqual(len(add_dirs), len(set(add_dirs)))
+
+                # Auto-detect without extra_writable_roots
+                argv_auto_a, _, _ = providers.build_launch_spec(
+                    provider_name=prov,
+                    prompt="hello",
+                    prompt_file=self.base / "p.md",
+                    final_file=self.base / "f.md",
+                    run_dir=run,
+                    cwd=wt,
+                    sandbox="workspace-write",
+                )
+                self.assertIn(str(repo_git), _extract_add_dirs(argv_auto_a))
+
+                # Safe mode keeps only run_dir in --add-dir
+                argv_safe, _, _ = providers.build_launch_spec(
+                    provider_name=prov,
+                    prompt="hello",
+                    prompt_file=self.base / "p.md",
+                    final_file=self.base / "f.md",
+                    run_dir=run,
+                    cwd=wt,
+                    sandbox="safe",
+                    extra_writable_roots=[repo_git],
+                )
+                self.assertEqual(_extract_add_dirs(argv_safe), [str(run)])
+        finally:
+            if old_key is None:
+                os.environ.pop("DEEPSEEK_API_KEY", None)
+            else:
+                os.environ["DEEPSEEK_API_KEY"] = old_key
+
+    def test_build_launch_spec_propagates_pythonpath_for_zero_install(self):
+        expected_src = str(Path(providers.__file__).resolve().parent.parent)
+        old_pp = os.environ.pop("PYTHONPATH", None)
+        try:
+            _, env_empty, _ = providers.build_launch_spec(
+                provider_name="codex",
+                prompt="hello",
+                prompt_file=self.base / "p.md",
+                final_file=self.base / "f.md",
+                run_dir=self.base,
+                cwd=self.repo,
+            )
+            self.assertEqual(env_empty["PYTHONPATH"], expected_src)
+
+            os.environ["PYTHONPATH"] = f"/custom/path{os.pathsep}/other/path"
+            _, env_existing, _ = providers.build_launch_spec(
+                provider_name="codex",
+                prompt="hello",
+                prompt_file=self.base / "p.md",
+                final_file=self.base / "f.md",
+                run_dir=self.base,
+                cwd=self.repo,
+            )
+            parts = env_existing["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(parts[0], expected_src)
+            self.assertIn("/custom/path", parts)
+            self.assertEqual(parts.count(expected_src), 1)
+        finally:
+            if old_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = old_pp

@@ -309,6 +309,36 @@ def claim_attempt(run: Path, state: dict, role: str = "worker") -> dict:
     return attempt
 
 
+def _extra_writable_roots(state: dict, cwd: Path) -> list[Path]:
+    """Collect extra writable directories required by workspace-write sandboxes (e.g., Git common dir)."""
+    roots: list[Path] = []
+    ws = state.get("workspace") or {}
+    if ws.get("mode") == "git":
+        common: Path | None = None
+        repo_raw = ws.get("repo")
+        if repo_raw:
+            repo_path = Path(repo_raw)
+            if repo_path.exists():
+                try:
+                    raw = os.fsdecode(checkpoint.git(repo_path, "rev-parse", "--git-common-dir")).strip()
+                    if raw:
+                        cand = Path(raw)
+                        if not cand.is_absolute():
+                            cand = repo_path / cand
+                        cand = cand.resolve()
+                        if cand.is_dir():
+                            common = cand
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    fallback = (repo_path / ".git").resolve()
+                    if fallback.is_dir():
+                        common = fallback
+        if common is None:
+            common = providers.detect_git_common_dir(cwd)
+        if common is not None and common.exists():
+            roots.append(common)
+    return roots
+
+
 def launch_attempt(run: Path, aid: str) -> None:
     with locked(run):
         state = load(run)
@@ -344,6 +374,7 @@ def launch_attempt(run: Path, aid: str) -> None:
         atomic_write(prompt_file, prompt)
 
         cwd = Path(cfg["cwd"])
+        extra_roots = _extra_writable_roots(state, cwd)
         try:
             argv, child_env, safe_meta = providers.build_launch_spec(
                 provider_name=prov_name,
@@ -363,6 +394,7 @@ def launch_attempt(run: Path, aid: str) -> None:
                     "RELAY_ATTEMPT_ID": aid,
                     "RELAY_GATE_SEQ": str(a["gate_seq"]),
                 },
+                extra_writable_roots=extra_roots,
             )
             unit_prefix = f"relay-{run.name[:8]}-{aid[:8]}"
             with (d / "events.jsonl").open("w") as out, (d / "stderr.log").open("w") as err:
@@ -536,10 +568,12 @@ def helper_add(
         commit(run, state)
 
     # Spawn detached launcher for helper
+    launcher_env = providers.ensure_pythonpath(dict(os.environ))
     with (hdir / "launcher.log").open("a") as log:
         p = subprocess.Popen(
             [sys.executable, "-m", "agent_relay.runtime", "helper", str(run), name],
             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+            env=launcher_env,
         )
     Thread(target=p.wait, daemon=True).start()
     until = time.monotonic() + 5.0
@@ -567,6 +601,8 @@ def _launch_helper(run: Path, name: str) -> None:
         prompt_file = hdir / "prompt.md"
         report_file = Path(h["report_path"])
         prompt = prompt_file.read_text(encoding="utf-8")
+        helper_cwd = Path(h["cwd"])
+        extra_roots = _extra_writable_roots(state, helper_cwd)
         try:
             argv, child_env, safe_meta = providers.build_launch_spec(
                 provider_name=h["provider"],
@@ -574,11 +610,12 @@ def _launch_helper(run: Path, name: str) -> None:
                 prompt_file=prompt_file,
                 final_file=report_file,
                 run_dir=run,
-                cwd=Path(h["cwd"]),
+                cwd=helper_cwd,
                 sandbox=h["sandbox"],
                 model=h.get("model"),
                 cmd_override=h.get("cmd_override"),
                 extra_env={"RELAY_HELPER_DEPTH": "1", "RELAY_HELPER_NAME": name},
+                extra_writable_roots=extra_roots,
             )
             unit_prefix = f"relay-{run.name[:8]}-h-{h['helper_id'][:8]}"
             with (hdir / "events.jsonl").open("w") as out, (hdir / "stderr.log").open("w") as err:
@@ -1035,10 +1072,12 @@ def step(run: Path, deadline: float | None = None) -> bool:
         return True
 
     if action == "launch":
+        launcher_env = providers.ensure_pythonpath(dict(os.environ))
         with (Path(a["attempt_dir"]) / "launcher.log").open("a") as log:
             p = subprocess.Popen(
                 [sys.executable, "-m", "agent_relay.runtime", "attempt", str(run), a["attempt_id"]],
                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                env=launcher_env,
             )
         Thread(target=p.wait, daemon=True).start()
         while p.returncode is None:

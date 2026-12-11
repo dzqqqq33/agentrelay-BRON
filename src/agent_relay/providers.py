@@ -184,6 +184,78 @@ def validate_extra_args(args: list[str]) -> list[str]:
     return list(args)
 
 
+def ensure_pythonpath(env: dict[str, str]) -> dict[str, str]:
+    """Ensure PYTHONPATH includes the parent directory of the agent_relay package."""
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if pkg_parent not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([pkg_parent, *parts])
+    return env
+
+
+def detect_git_common_dir(cwd: Path) -> Path | None:
+    """Detect the Git common directory when cwd is a linked Git worktree."""
+    dot_git = Path(cwd) / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    first_line = lines[0].strip()
+    if not first_line.lower().startswith("gitdir:"):
+        return None
+    raw_gitdir = first_line.split(":", 1)[1].strip()
+    if not raw_gitdir:
+        return None
+    gitdir = Path(raw_gitdir)
+    if not gitdir.is_absolute():
+        gitdir = Path(cwd) / gitdir
+    try:
+        gitdir = gitdir.resolve()
+    except OSError:
+        return None
+    if not gitdir.is_dir():
+        return None
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_common:
+                common = Path(raw_common)
+                if not common.is_absolute():
+                    common = gitdir / common
+                common = common.resolve()
+                if common.is_dir():
+                    return common
+        except OSError:
+            pass
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.is_dir():
+        return gitdir.parent.parent.resolve()
+    return gitdir
+
+
+def _dedup_paths(paths: list[Path]) -> list[str]:
+    """Deduplicate filesystem paths while preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in paths:
+        p = Path(item)
+        raw = str(p)
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = raw
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(raw)
+    return out
+
+
 def build_launch_spec(
     *,
     provider_name: str,
@@ -199,6 +271,7 @@ def build_launch_spec(
     resume_session_id: str | None = None,
     fork_from_session: str | None = None,
     extra_env: dict[str, str] | None = None,
+    extra_writable_roots: list[Path] | None = None,
 ) -> tuple[list[str], dict[str, str], dict]:
     """Return (argv, child_env, safe_meta). Secrets live ONLY in child_env, never in argv/safe_meta."""
     if sandbox not in SANDBOX_MODES:
@@ -250,6 +323,16 @@ def build_launch_spec(
         RELAY_FINAL_FILE=str(final_file),
         RELAY_RUN_DIR=str(run_dir),
     )
+    ensure_pythonpath(child_env)
+
+    resolved_extras: list[Path] = []
+    for item in extra_writable_roots or []:
+        p = Path(item)
+        if p.exists():
+            resolved_extras.append(p)
+    detected_git_common = detect_git_common_dir(cwd)
+    if detected_git_common is not None and detected_git_common.exists():
+        resolved_extras.append(detected_git_common)
 
     if protocol == "codex_exec":
         sandbox_args: list[str] = []
@@ -259,7 +342,8 @@ def build_launch_spec(
             sandbox_args.extend(["-c", 'sandbox_mode="read-only"'])
         else:
             sandbox_args.extend(["-c", 'sandbox_mode="workspace-write"'])
-            roots_json = json.dumps([str(cwd), str(run_dir)])
+            roots = _dedup_paths([cwd, run_dir, Path(tmp), *resolved_extras])
+            roots_json = json.dumps(roots)
             sandbox_args.extend(["-c", f"sandbox_workspace_write.writable_roots={roots_json}"])
         opts = [*sandbox_args, "--skip-git-repo-check"]
         if eff_model:
@@ -274,7 +358,11 @@ def build_launch_spec(
             argv = [exe, "exec", *opts, prompt]
     elif protocol == "anthropic_messages":
         argv = [exe, "-p", "--setting-sources", "", "--output-format", "stream-json", "--verbose"]
-        argv.extend(["--add-dir", str(run_dir)])
+        add_dirs = [run_dir]
+        if sandbox == "workspace-write":
+            add_dirs.extend(resolved_extras)
+        for d_str in _dedup_paths(add_dirs):
+            argv.extend(["--add-dir", d_str])
         if sandbox == "danger":
             argv.append("--dangerously-skip-permissions")
         elif sandbox == "safe":

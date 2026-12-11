@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Zero-install launcher for agent-relay (pure stdlib, symlink-safe on Linux & macOS)."""
+from pathlib import Path
+import sys
+
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+from agent_relay.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

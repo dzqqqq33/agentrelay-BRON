@@ -1,14 +1,19 @@
 """Tests for standalone `relay serve`: Host/Origin/CSRF, one-time token, 409 conflicts, idempotency, read-only."""
+import contextlib
+import errno
+import io
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 from threading import Thread
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
-from agent_relay import checkpoint, config, server, store
+from agent_relay import checkpoint, cli, config, server, store
 
 
 class ServerTest(unittest.TestCase):
@@ -114,3 +119,80 @@ class ServerTest(unittest.TestCase):
                             body={"id": self.run.name, "body": "nope"},
                             headers={"Origin": origin, "X-Relay-Token": ex["token"]})
         self.assertEqual(code, 403)
+
+    def _occupy_loopback_port(self) -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        self.addCleanup(sock.close)
+        return sock.getsockname()[1]
+
+    def test_default_port_auto_fallback_when_occupied(self):
+        busy_port = self._occupy_loopback_port()
+        with mock.patch.object(server, "DEFAULT_PORT", busy_port):
+            httpd, st = server.create_server(root=self.runs, bound_run=self.run, writable=True, port=None)
+            t = Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(httpd.shutdown)
+            self.addCleanup(httpd.server_close)
+            self.assertNotEqual(st.port, busy_port)
+            self.assertGreater(st.port, 0)
+            self.assertEqual(st.fallback_from_port, busy_port)
+            code, meta = self._req(st.port, "/api/meta")
+            self.assertEqual(code, 200)
+            self.assertTrue(meta["ok"])
+
+    def test_explicit_occupied_port_raises_without_fallback(self):
+        busy_port = self._occupy_loopback_port()
+        with self.assertRaises(OSError) as ctx:
+            server.create_server(root=self.runs, bound_run=self.run, writable=True, port=busy_port)
+        self.assertEqual(ctx.exception.errno, errno.EADDRINUSE)
+
+    def test_explicit_port_zero_allocates_free_port(self):
+        httpd, st = server.create_server(root=self.runs, bound_run=self.run, writable=True, port=0)
+        self.addCleanup(httpd.server_close)
+        self.assertGreater(st.port, 0)
+        self.assertIsNone(st.fallback_from_port)
+
+    def test_serve_cli_flags_and_open_browser_behavior(self):
+        parser = cli.build_parser()
+        default_args = parser.parse_args(["serve"])
+        self.assertIsNone(default_args.port)
+        self.assertFalse(default_args.open_browser)
+
+        open_args = parser.parse_args(["serve", "--open", "--port", "0"])
+        self.assertEqual(open_args.port, 0)
+        self.assertTrue(open_args.open_browser)
+
+        busy_port = self._occupy_loopback_port()
+        opened_urls: list[str] = []
+
+        def fake_open(url: str) -> bool:
+            opened_urls.append(url)
+            return True
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(server, "DEFAULT_PORT", busy_port),
+            mock.patch.object(server, "_has_local_browser_env", return_value=True),
+            mock.patch.object(server.webbrowser, "open", side_effect=fake_open),
+            mock.patch.object(server.ThreadingHTTPServer, "serve_forever", return_value=None),
+            contextlib.redirect_stdout(buf),
+        ):
+            server.serve_forever(root=self.runs, bound_run=self.run, writable=True, port=None, open_browser=True)
+        out = buf.getvalue()
+        self.assertEqual(len(opened_urls), 1)
+        self.assertIn(f"Port {busy_port} is in use; switched to available loopback port ", out)
+        self.assertIn("ssh -N -L ", out)
+        self.assertIn(opened_urls[0], out)
+
+        # Browser open failure prints fallback guidance without crashing
+        buf_fail = io.StringIO()
+        with (
+            mock.patch.object(server, "_has_local_browser_env", return_value=True),
+            mock.patch.object(server.webbrowser, "open", side_effect=RuntimeError("no browser")),
+            mock.patch.object(server.ThreadingHTTPServer, "serve_forever", return_value=None),
+            contextlib.redirect_stdout(buf_fail),
+        ):
+            server.serve_forever(root=self.runs, bound_run=self.run, writable=True, port=0, open_browser=True)
+        self.assertIn("Could not open a local browser automatically", buf_fail.getvalue())
