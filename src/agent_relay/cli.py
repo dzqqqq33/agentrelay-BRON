@@ -292,6 +292,8 @@ def build_parser() -> argparse.ArgumentParser:
     wsub = p_weights.add_subparsers(dest="wop", required=True)
 
     p_wcat = wsub.add_parser("categories", help="list the 6 standard capability focus categories")
+    p_wcat.add_argument("--profile", type=Path, help="optional roles.toml/.json profile to preview per-category scores & weights")
+    p_wcat.add_argument("--override", action="append", default=[], help="optional role overrides applied before preview")
     p_wcat.add_argument("--benchmarks", type=Path)
     p_wcat.add_argument("--json", dest="as_json", action="store_true")
 
@@ -336,6 +338,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ninit.add_argument("--benchmarks", type=Path, help="optional benchmarks.toml/.json path")
     p_ninit.add_argument("--verify-cmd", help="optional deterministic verification command")
     p_ninit.add_argument("--panel-id", help="optional explicit panel ID")
+    p_ninit.add_argument(
+        "--approaches",
+        action="append",
+        default=[],
+        help="optional comma-separated canonical approach_id choices shared by all blind analysts (default: primary_plan)",
+    )
+    p_ninit.add_argument(
+        "--default-approach-id",
+        default=None,
+        help="override default canonical approach_id when --approaches is not set (default: primary_plan)",
+    )
 
     p_nsub = nsub.add_parser("submit-r1", parents=[p_state_root], help="submit validated R1 JSON for a role (e.g. host)")
     p_nsub.add_argument("panel_id")
@@ -914,15 +927,33 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "weights":
             if args.wop == "categories":
-                doc = weights.load_benchmarks(args.benchmarks)
+                prof_for_cat = roles.load_profile(args.profile, overrides=args.override) if args.profile is not None else None
+                bpath = args.benchmarks or (prof_for_cat.benchmarks.file if prof_for_cat is not None else None)
+                doc = weights.load_benchmarks(bpath)
+                previews = None
+                if prof_for_cat is not None:
+                    previews = {
+                        cat: weights.recommend_weights(
+                            prof_for_cat.analysts,
+                            focus=cat,
+                            benchmarks_path=bpath,
+                            temperature=prof_for_cat.benchmarks.temperature,
+                            min_weight=prof_for_cat.benchmarks.min_weight,
+                            max_weight=prof_for_cat.benchmarks.max_weight,
+                        )
+                        for cat in weights.BENCHMARK_CATEGORIES
+                    }
                 if args.as_json:
-                    print(json.dumps({
+                    payload = {
                         "snapshot_date": doc["meta"].get("snapshot_date"),
                         "source": doc["source"],
                         "categories": doc["categories"],
-                    }, ensure_ascii=False, indent=2))
+                    }
+                    if previews is not None:
+                        payload["previews"] = previews
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
                 else:
-                    print(weights.format_categories_table(doc))
+                    print(weights.format_categories_table(doc, previews=previews))
                 return 0
             if args.wop == "show":
                 doc = weights.load_benchmarks(args.benchmarks)
@@ -987,6 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
                     benchmarks_path=args.benchmarks,
                     verify_cmd=args.verify_cmd,
                     panel_id=args.panel_id,
+                    approach_options=args.approaches or None,
+                    default_approach_id=args.default_approach_id,
                 )
             elif args.nop == "submit-r1":
                 res = panel.submit_r1(

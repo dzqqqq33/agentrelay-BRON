@@ -896,6 +896,28 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
             else:
                 os.environ["CODEX_HOME"] = old_ch
 
+    def test_weights_categories_profile_preview_and_panel_approach_contract(self) -> None:
+        cat_cli = self._run_cli("weights", "categories", "--profile", str(REPO_ROOT / "configs" / "roles.example.toml"))
+        self.assertEqual(cat_cli.returncode, 0, cat_cli.stderr)
+        self.assertIn("MODEL SCORES & WEIGHTS", cat_cli.stdout)
+        self.assertIn("gpt-5-codex 90.0", cat_cli.stdout)
+        self.assertNotIn("unranked", cat_cli.stdout)
+
+        st_def = panel.init_panel(self.state_root, brief="Single task", repo=self.repo)
+        self.assertEqual(st_def["approach_contract"]["default_approach_id"], "primary_plan")
+        lead = roles.WorkflowProfile.from_dict(st_def["profile"]).lead_analyst
+        prompt_def = panel._build_r1_blind_prompt(
+            lead, "Single task", self.repo, Path(st_def["panel_dir"]),
+            approach_contract=st_def["approach_contract"],
+        )
+        self.assertIn("`primary_plan`", prompt_def)
+
+        st_cands = panel.init_panel(
+            self.state_root, brief="Compare two routes", repo=self.repo,
+            approach_options=["route_a,route_b"],
+        )
+        self.assertEqual(st_cands["approach_contract"]["candidate_approaches"], ["route_a", "route_b"])
+
 
 if __name__ == "__main__":
     unittest.main()

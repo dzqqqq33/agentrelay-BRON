@@ -280,6 +280,53 @@ def _read_brief_input(brief: str | Path) -> str:
     return s.strip()
 
 
+DEFAULT_APPROACH_ID = "primary_plan"
+ALT_APPROACH_PREFIX = "alt_"
+
+
+def _normalize_approach_token(raw: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw or "").strip().lower()).strip("_")
+    if not s:
+        raise ValueError(f"Invalid approach_id token: {raw!r}")
+    return s
+
+
+def build_approach_contract(
+    approach_options: list[str] | None = None,
+    *,
+    default_approach_id: str | None = None,
+) -> dict:
+    """Build a deterministic approach_id naming contract shared by all blind R1 analysts."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in approach_options or []:
+        for part in str(raw).split(","):
+            if not part.strip():
+                continue
+            tok = _normalize_approach_token(part)
+            if tok not in seen:
+                seen.add(tok)
+                candidates.append(tok)
+    default_id = _normalize_approach_token(default_approach_id) if default_approach_id else DEFAULT_APPROACH_ID
+    if candidates:
+        rule = (
+            f"Choose `approach_id` from the canonical candidate list {candidates} when backing one of those routes. "
+            f"Use `{ALT_APPROACH_PREFIX}<short_snake_case>` ONLY if proposing a genuinely competing architecture outside that list."
+        )
+    else:
+        rule = (
+            f"Use exact `approach_id` = `{default_id}` when proposing a standard plan aligned with the brief's goals. "
+            f"Use `{ALT_APPROACH_PREFIX}<short_snake_case>` ONLY if advocating a genuinely competing architectural direction "
+            "or rejecting a core premise of the brief (do NOT invent free-form synonyms for the default plan)."
+        )
+    return {
+        "default_approach_id": default_id,
+        "candidate_approaches": candidates,
+        "alt_prefix": ALT_APPROACH_PREFIX,
+        "rule": rule,
+    }
+
+
 def init_panel(
     state_root: Path,
     *,
@@ -292,6 +339,8 @@ def init_panel(
     benchmarks_path: Path | str | None = None,
     verify_cmd: str | None = None,
     panel_id: str | None = None,
+    approach_options: list[str] | None = None,
+    default_approach_id: str | None = None,
 ) -> dict:
     """Initialize a new multi-agent blind analysis panel (optionally auto-weighted by --focus)."""
     brief_text = _read_brief_input(brief)
@@ -331,6 +380,10 @@ def init_panel(
     store.atomic_write(pdir / "brief.md", brief_text + "\n")
 
     now = store.timestamp()
+    approach_contract = build_approach_contract(
+        approach_options,
+        default_approach_id=default_approach_id,
+    )
     state = {
         "version": 1,
         "panel_id": pid,
@@ -339,6 +392,7 @@ def init_panel(
         "owner_id": owner_id.strip() if isinstance(owner_id, str) and owner_id.strip() else None,
         "repo": str(repo_path),
         "verify_cmd": verify_cmd.strip() if isinstance(verify_cmd, str) and verify_cmd.strip() else None,
+        "approach_contract": approach_contract,
         "focus": weight_rec["focus"] if weight_rec else None,
         "weight_recommendation": weight_rec,
         "created_at": now,
@@ -417,8 +471,21 @@ def submit_r1(
         }
 
 
-def _build_r1_blind_prompt(role: roles.RoleSpec, brief_text: str, repo: Path, pdir: Path) -> str:
+def _build_r1_blind_prompt(
+    role: roles.RoleSpec,
+    brief_text: str,
+    repo: Path,
+    pdir: Path,
+    *,
+    approach_contract: dict | None = None,
+) -> str:
     schema_str = json.dumps(R1_JSON_SCHEMA, ensure_ascii=False, indent=2)
+    contract = approach_contract or build_approach_contract()
+    cands = contract.get("candidate_approaches") or []
+    if cands:
+        cand_line = f"- Canonical `approach_id` choices: {', '.join(f'`{c}`' for c in cands)}\n"
+    else:
+        cand_line = f"- Default canonical `approach_id`: `{contract.get('default_approach_id', DEFAULT_APPROACH_ID)}`\n"
     return (
         f"You are independent blind analyst '{role.role_id}' (authority={role.authority}).\n"
         f"Repository root (read-only analysis): {repo}\n\n"
@@ -428,6 +495,9 @@ def _build_r1_blind_prompt(role: roles.RoleSpec, brief_text: str, repo: Path, pd
         "- For any empirical claim in `evidence`, set `verified: true` ONLY if you directly observed the code line, "
         "test output, math proof, or experiment metric and cite a concrete non-empty `ref`.\n"
         "- Output ONLY a single valid JSON object matching the schema below.\n\n"
+        "APPROACH_ID NAMING CONTRACT (prevents non-substantive R2 splits):\n"
+        f"{cand_line}"
+        f"- Rule: {contract['rule']}\n\n"
         f"## Task Brief\n{brief_text}\n\n"
         f"## Required JSON Schema\n```json\n{schema_str}\n```\n"
     )
@@ -487,7 +557,13 @@ def run_r1(
                 fork_from = partner_decision["fork_from_session"]
 
         run_dir = pdir / "r1_runs" / _safe_role_filename(analyst.role_id)
-        prompt = _build_r1_blind_prompt(analyst, brief_text, repo, pdir)
+        prompt = _build_r1_blind_prompt(
+            analyst,
+            brief_text,
+            repo,
+            pdir,
+            approach_contract=st.get("approach_contract"),
+        )
         res = providers.run_role(
             analyst,
             prompt=prompt,

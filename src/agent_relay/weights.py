@@ -653,15 +653,30 @@ def update_benchmarks(
     }
 
 
-def format_categories_table(doc: dict) -> str:
+def format_categories_table(doc: dict, *, previews: dict[str, dict] | None = None) -> str:
     lines = [
         f"Benchmark Focus Categories (snapshot={doc['meta'].get('snapshot_date') or '-'})",
-        f"{'CATEGORY':<14} DESCRIPTION",
-        "-" * 96,
     ]
-    for cat in BENCHMARK_CATEGORIES:
-        desc = (doc.get("categories") or {}).get(cat, DEFAULT_CATEGORY_DESCRIPTIONS[cat])
-        lines.append(f"{cat:<14} {desc}")
+    if previews:
+        lines.append(f"{'CATEGORY':<14} {'MODEL SCORES & WEIGHTS (*=Lead)':<48} DESCRIPTION")
+        lines.append("-" * 124)
+        for cat in BENCHMARK_CATEGORIES:
+            desc = (doc.get("categories") or {}).get(cat, DEFAULT_CATEGORY_DESCRIPTIONS[cat])
+            rec = previews.get(cat) or {}
+            parts = []
+            for a in rec.get("analysts") or []:
+                star = "*" if (a.get("authority") == "lead" or a.get("is_lead")) else ""
+                sc_val = a.get("raw_score") if a.get("raw_score") is not None else a.get("effective_score")
+                sc = f"{sc_val:.1f}" if sc_val is not None else "unranked"
+                parts.append(f"{a['model']} {sc} ({a['weight']:.2f}{star})")
+            preview_s = " | ".join(parts) if parts else "-"
+            lines.append(f"{cat:<14} {preview_s:<48} {desc}")
+    else:
+        lines.append(f"{'CATEGORY':<14} DESCRIPTION")
+        lines.append("-" * 96)
+        for cat in BENCHMARK_CATEGORIES:
+            desc = (doc.get("categories") or {}).get(cat, DEFAULT_CATEGORY_DESCRIPTIONS[cat])
+            lines.append(f"{cat:<14} {desc}")
     lines.append("")
     lines.append("Combine categories with commas, e.g. `--focus writing,long_context`.")
     return "\n".join(lines)
