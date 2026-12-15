@@ -385,6 +385,7 @@ def launch_attempt(run: Path, aid: str) -> None:
                 cwd=cwd,
                 sandbox=cfg.get("sandbox", "workspace-write"),
                 model=part.get("model") or cfg.get("model"),
+                effort=part.get("effort") or cfg.get("effort"),
                 cmd_override=part.get("cmd") or cfg.get("cmd"),
                 extra_args=cfg.get("args") or [],
                 resume_session_id=resume_sid,
@@ -888,10 +889,11 @@ def _sync_partner_after_attempt(run: Path, state: dict, part: dict, sid: str, sm
 
     p_root = Path(pmeta["partner_root"]) if pmeta.get("partner_root") else config.partner_root()
     owner_id = str(pmeta["owner_id"])
+    slot = str(pmeta.get("slot") or partner_mod.DEFAULT_SLOT)
     kind = pmeta.get("kind") or ("fork" if smode == "fork" or part.get("session_origin") == "partner_fork" else "main")
     try:
         if smode == "fork" or kind == "fork":
-            partner_mod.record_launch(p_root, owner_id, kind="fork", session_id=sid)
+            partner_mod.record_launch(p_root, owner_id, kind="fork", session_id=sid, slot=slot)
         elif smode == "new" and kind == "main":
             partner_mod.record_launch(
                 p_root,
@@ -900,6 +902,7 @@ def _sync_partner_after_attempt(run: Path, state: dict, part: dict, sid: str, sm
                 provider=part.get("provider"),
                 session_id=sid,
                 relay_run=str(Path(run).resolve()),
+                slot=slot,
             )
     except (OSError, ValueError):
         pass

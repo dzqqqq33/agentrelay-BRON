@@ -15,7 +15,7 @@ Use this skill to test code logic, architecture trade-offs, experimental designs
 
 | Setting | Default | Override |
 | --- | --- | --- |
-| Debate mode | **R1 Double-Blind → Conflict Convergence via `agent-relay`** | When explicitly requested by user: **Full Symmetric 3-Round Double-Blind (`R1 → R2 → R3`)** or **Single-Round Pre-Dispatch Critique** (Section 7). |
+| Debate mode | **R1 Double-Blind → Conflict Convergence via `agent-relay`** | When explicitly requested by user: **Modular N≥2 Evidence-Weighted Panel (`relay panel`)**, **Full Symmetric 3-Round Double-Blind (`R1 → R2 → R3`)**, or **Single-Round Pre-Dispatch Critique** (Sections 5, 7, 9). |
 | Pacing | **User-paced**: stop after R1 to present core conflicts and confirm entering `agent-relay` / next round | Only auto-advance if the user explicitly authorizes continuous execution for this debate. |
 | Report author | Host writes `report.md` objectively (no verdict sentence) | If user asks for a neutral report, delegate `report_neutral.md` to a fresh subagent with zero debate history (Section 6). |
 | Permissions | **Read-only** on target codebase/logs; small read-only verification scripts allowed if outputs stay inside the debate directory | Never edit production/repo code, never submit remote cluster/cloud jobs, never kill external processes. If a new experiment is required to settle a dispute, list it under "Decisive Evidence Needed". |
@@ -216,3 +216,37 @@ Add a short closing paragraph: *"Least certain point in my analysis."*
 - **User Ruling**: <Pending / Decision>
 - **Next Step**:
 ```
+
+---
+
+## 9. Optional Mode C: Modular N≥2 Capability-Weighted Panel (`relay weights` + `relay panel`)
+
+When a design or engineering decision involves **2 or more models** (e.g., Host + Codex + Claude/Gemini/DeepSeek) and should lead directly into a SHA-256 locked specification and isolated execution pipeline:
+
+1. **Ask 1 quick focus question before R1** (zero-click default is `overall`):
+   - Focus options: `overall`, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`, or comma combinations (e.g., `writing,long_context`).
+   - Preview weights and dynamic Lead switching:
+     ```bash
+     relay weights recommend --profile configs/roles.example.toml --focus coding
+     relay weights recommend --profile configs/roles.example.toml --focus writing
+     ```
+   - `relay weights` projects benchmark scores through temperature Softmax clamped to `[0.15, 0.80]` (`sum == 1.0`), marks missing models `unranked` honestly, and assigns `authority="lead"` dynamically to the highest scorer.
+2. **Run blind R1 & tiered evidence-weighted arbitration**:
+   ```bash
+   PANEL=$(relay panel init \
+     --brief brief.md --repo /path/to/repo --owner "$OWNER_ID" \
+     --profile configs/roles.example.toml --focus coding | \
+     python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
+   relay panel submit-r1 "$PANEL" --role analysis.host --file host_r1.json
+   relay panel run-r1 "$PANEL"
+   relay panel arbitrate "$PANEL"
+   ```
+   - Subjective divergence resolves immediately to the highest-weight camp / dynamic Lead while keeping minority dissent and risks in the locked spec watchlist.
+   - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` + `ref`) from a lower-weight analyst automatically triggers 1 targeted R2 challenge (`relay panel challenge-r2 "$PANEL"`), escalating to `relay panel resolve-escalation` only on deadlock.
+3. **Lock spec & hand off to `relay pipeline`**:
+   ```bash
+   relay panel lock-spec "$PANEL"
+   relay pipeline execute "$PANEL"
+   relay pipeline review "$PANEL" --auto-approve-verify --auto-land
+   ```
+   Hot-swap execution between `separate_session` (cross-vendor executor + independent read-only CLI reviewer) and `in_session_subagent` (reusing the bound lead session with audited native subagent delegation via `relay pipeline audit-delegation "$PANEL"`).

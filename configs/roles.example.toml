@@ -1,0 +1,106 @@
+# Declarative modular workflow profile for `agent-relay` (`relay roles / weights / panel / pipeline`).
+# Copy to ~/.agent-relay/roles.toml (or pass `--profile path/to/roles.toml`) to customize.
+#
+# Hot-swap any role dynamically without editing this file:
+#   relay roles show --profile configs/roles.example.toml \
+#     --override analysis.challenger=gemini:gemini-2.5-pro:high \
+#     --focus long_context
+#
+# Execution dispatch_mode supports two clean patterns:
+#   1) "separate_session" (default below):
+#      Cross-vendor executor slot + independent read-only CLI reviewer (`relay pipeline review`).
+#   2) "in_session_subagent" (one-command hot-swap):
+#      Reuse the bound lead partner session via `--worker-session`, delegate implementation to a native
+#      subagent inside the same session, review in-place, and audit via `relay pipeline audit-delegation`:
+#        --override execution.worker.dispatch_mode=in_session_subagent \
+#        --override execution.worker.delegate_model=gpt-5-codex \
+#        --override execution.worker.delegate_effort=xhigh \
+#        --override execution.worker.delegate_fork_context=false \
+#        --override execution.worker.partner_slot=analysis.lead
+
+name = "oss_modular_example"
+
+[benchmarks]
+default_focus = "overall"
+temperature = 10.0
+min_weight = 0.15
+max_weight = 0.80
+
+[arbitration]
+mode = "evidence_weighted"
+hard_evidence_types = ["code_line", "test_output", "math_proof", "experiment_metric"]
+max_challenge_rounds = 1
+
+[execution_backend]
+kind = "agent_relay"
+verify_policy = "ask"
+verify_cmd = ""
+verify_timeout = 300
+helper_policy = "off"
+sandbox = "workspace-write"
+limit = 3
+min_free_gib = 0.5
+
+# ---- Stage 1: Blind Multi-Agent Analysis Panel (N >= 2) ----
+
+[[analysts]]
+role_id = "analysis.host"
+provider = "host"
+model = "claude-sonnet-4-5"
+weight = 0.25
+authority = "co_analyst"
+sandbox = "safe"
+partner_slot = "analysis.host"
+
+[[analysts]]
+role_id = "analysis.lead"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+weight = 0.50
+authority = "lead"
+sandbox = "safe"
+partner_slot = "analysis.lead"
+timeout_sec = 300
+
+[[analysts]]
+role_id = "analysis.challenger"
+provider = "claude"
+model = "claude-opus-4-5"
+effort = "high"
+weight = 0.25
+authority = "challenger"
+sandbox = "safe"
+partner_slot = "analysis.challenger"
+timeout_sec = 300
+
+# ---- Stage 2: Isolated Git-Worktree Executor ----
+# To default to in-session subagent delegation instead of separate_session, uncomment:
+#   dispatch_mode = "in_session_subagent"
+#   delegate_model = "gpt-5-codex"
+#   delegate_effort = "xhigh"
+#   delegate_fork_context = false
+#   partner_slot = "analysis.lead"
+
+[executor]
+role_id = "execution.worker"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "xhigh"
+dispatch_mode = "separate_session"
+authority = "executor"
+sandbox = "workspace-write"
+partner_slot = "execution.worker"
+timeout_sec = 1200
+
+# ---- Stage 3: Independent Read-Only CLI Reviewer ----
+
+[reviewer]
+role_id = "review.lead"
+provider = "deepseek"
+model = "deepseek-reasoner"
+effort = "high"
+authority = "reviewer"
+sandbox = "safe"
+partner_slot = "review.lead"
+timeout_sec = 300

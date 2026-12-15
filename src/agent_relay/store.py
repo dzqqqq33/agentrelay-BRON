@@ -211,6 +211,7 @@ def _sync_partner_on_close(run: Path, state: dict) -> None:
     if not isinstance(sid, str) or not sid.strip() or sid.startswith("-"):
         sid = None
     kind = pmeta.get("kind") or ("fork" if wpart.get("session_origin") == "partner_fork" else "main")
+    slot = str(pmeta.get("slot") or partner_mod.DEFAULT_SLOT)
     try:
         partner_mod.record_finish(
             p_root,
@@ -218,6 +219,7 @@ def _sync_partner_on_close(run: Path, state: dict) -> None:
             kind=kind,
             session_id=sid,
             relay_run=str(Path(run).resolve()),
+            slot=slot,
         )
     except (OSError, ValueError):
         pass

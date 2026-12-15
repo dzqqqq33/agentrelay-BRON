@@ -217,6 +217,68 @@ relay daemon "$RUN" &
 #   relay helper land "$RUN" tests
 #   # Then run local checks and post ONE unified READY_FOR_REVIEW.
 
-# 3. Periodic fork hygiene (strictly excludes every owner's active primary session):
+# 3. Periodic fork hygiene (strictly excludes every owner's active primary session across all slots):
 relay partner list-forks --json
+```
+
+---
+
+### Workflow 5: Modular Roles, Capability-Weighted Panel & Dual-Mode Pipeline (`roles` / `weights` / `panel` / `pipeline`)
+
+Best for complex architecture or multi-file tasks where N≥2 models should analyze blind first, dynamically shift authority by task capability focus, lock an immutable SHA-256 specification, and execute with either cross-vendor review or audited in-session subagent delegation.
+
+```bash
+OWNER="chat-session-03"
+REPO="/path/to/your/repo"
+
+# 1. Inspect available capability focus categories & preview dynamic Lead switching
+relay weights categories
+relay weights recommend --profile configs/roles.example.toml --focus coding
+relay weights recommend --profile configs/roles.example.toml --focus writing,long_context
+
+# Optional: preview hot-swapped roles with dynamic focus weights
+relay roles show --profile configs/roles.example.toml \
+  --override analysis.challenger=gemini:gemini-2.5-pro:high \
+  --focus long_context
+
+# 2. Initialize panel with automatic benchmark weighting (recorded in panel.json)
+PANEL=$(relay panel init \
+  --brief "Design and implement incremental cache compaction with rollback safety." \
+  --repo "$REPO" --owner "$OWNER" \
+  --profile configs/roles.example.toml --focus coding \
+  --verify-cmd "pytest -q" | python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
+
+# 3. Blind R1: submit Host stance + run CLI analysts in parallel isolated partner slots
+relay panel submit-r1 "$PANEL" --role analysis.host --file host_r1.json
+relay panel run-r1 "$PANEL"
+
+# 4. Tiered evidence-weighted arbitration
+#    - Subjective divergence -> weighted Lead wins immediately (minority dissent preserved).
+#    - Verified hard evidence from minority -> triggers 1 targeted R2 challenge (`challenge-r2`).
+relay panel arbitrate "$PANEL"
+# If status == "r2_challenge_required":
+#   relay panel challenge-r2 "$PANEL"
+# If status == "escalate_to_user":
+#   relay panel resolve-escalation "$PANEL" --choice lead --note "Keep atomic rename invariant"
+
+# 5. Lock immutable spec.json / spec.md (SHA-256 spec_digest) and backflow to analyst slots
+relay panel lock-spec "$PANEL"
+
+# 6A. Execute in `separate_session` mode (default) + automated read-only CLI Reviewer
+relay pipeline execute "$PANEL"
+relay pipeline review "$PANEL" --auto-approve-verify --auto-land
+
+# 6B. OR hot-swap to `in_session_subagent` mode (reuse bound lead session + audit native subagents)
+relay pipeline execute "$PANEL" \
+  --override execution.worker.dispatch_mode=in_session_subagent \
+  --override execution.worker.delegate_model=gpt-5-codex \
+  --override execution.worker.delegate_effort=xhigh \
+  --override execution.worker.delegate_fork_context=false \
+  --override execution.worker.partner_slot=analysis.lead
+relay pipeline audit-delegation "$PANEL"
+
+# Reattach after timeout without recreating the run, or hand off all partner slots lazily:
+relay pipeline attach "$PANEL" --timeout 1200
+relay partner prepare-handoff --old-owner "$OWNER" --new-owner "chat-session-04" --all-slots \
+  --summary "Compaction spec locked and landed."
 ```

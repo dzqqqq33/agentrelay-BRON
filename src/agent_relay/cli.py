@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, checkpoint, config, demo, observe, partner, providers, runtime, server, store
+from . import __version__, checkpoint, config, demo, observe, panel, partner, pipeline, providers, roles, runtime, server, store, weights
 
 
 def _wait_gate(run: Path, after: int, timeout: int) -> None:
@@ -35,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--worker", default="codex", help="worker provider/role name (e.g. codex, claude, deepseek, glm, kimi, generic)")
     p_init.add_argument("--reviewer", default="manual", help="reviewer provider/role name (e.g. manual, antigravity, deepseek, claude, codex)")
     p_init.add_argument("--worker-model", help="override model for worker provider")
+    p_init.add_argument("--worker-effort", choices=providers.EFFORTS, help="unified reasoning effort for worker provider")
     p_init.add_argument("--reviewer-model", help="override model for reviewer provider")
     p_init.add_argument("--agy-reviewer", help="optional Antigravity reviewer conversation UUID")
     p_init.add_argument("--notify-cmd", help="optional shell command notified on reviewer gates (receives RELAY_NOTIFY_MESSAGE)")
@@ -47,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--worker-session", help="resume an existing worker session ID on Turn 1")
     p_init.add_argument("--fork-session", help="fork a source worker session ID into a new child session on Turn 1")
     p_init.add_argument("--partner", help="owner ID for automatic 1:1 long-lived partner session binding")
+    p_init.add_argument("--partner-slot", default=partner.DEFAULT_SLOT,
+                        help="partner slot name when --partner is set (default: default)")
     p_init.add_argument("--partner-mode", choices=("relay", "debate"), default="relay",
                         help="partner resolution mode when --partner is set (default: relay)")
     p_init.add_argument("--repo", type=Path)
@@ -220,16 +223,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pres = psub.add_parser("resolve", parents=[p_partner_root], help="resolve resume/fork/new/handoff action for an owner")
     p_pres.add_argument("owner_id")
+    p_pres.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
     p_pres.add_argument("--mode", choices=partner.RESOLVE_MODES, default="relay")
     p_pres.add_argument("--provider")
     p_pres.add_argument("--json", dest="as_json", action="store_true")
 
     p_pshow = psub.add_parser("show", parents=[p_partner_root], help="show partner record and live busy state")
     p_pshow.add_argument("owner_id")
+    p_pshow.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
+    p_pshow.add_argument("--all-slots", action="store_true", help="list all persisted slots for this owner")
     p_pshow.add_argument("--json", dest="as_json", action="store_true")
 
     p_plaunch = psub.add_parser("record-launch", parents=[p_partner_root], help="record a main or fork session launch")
     p_plaunch.add_argument("owner_id")
+    p_plaunch.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
     p_plaunch.add_argument("--kind", choices=partner.LAUNCH_KINDS, default="main")
     p_plaunch.add_argument("--provider")
     p_plaunch.add_argument("--session-id")
@@ -242,6 +249,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pfin = psub.add_parser("record-finish", parents=[p_partner_root], help="record completion of a main or fork session")
     p_pfin.add_argument("owner_id")
+    p_pfin.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
     p_pfin.add_argument("--kind", choices=partner.LAUNCH_KINDS, default="main")
     p_pfin.add_argument("--session-id")
     p_pfin.add_argument("--relay-run")
@@ -252,17 +260,154 @@ def build_parser() -> argparse.ArgumentParser:
     p_phand = psub.add_parser("prepare-handoff", parents=[p_partner_root], help="prepare lazy handoff from old owner to new owner")
     p_phand.add_argument("--old-owner", required=True)
     p_phand.add_argument("--new-owner", required=True)
+    p_phand.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
+    p_phand.add_argument("--all-slots", action="store_true", help="prepare lazy handoff across all persisted slots of old-owner")
     p_phand.add_argument("--summary")
     p_phand.add_argument("--handoff-file")
     p_phand.add_argument("--provider")
 
     p_prst = psub.add_parser("reset", parents=[p_partner_root], help="reset primary partner binding while preserving fork history")
     p_prst.add_argument("owner_id")
+    p_prst.add_argument("--slot", default=partner.DEFAULT_SLOT, help="partner slot name (default: default)")
     p_prst.add_argument("--clear-handoff", action="store_true")
 
     p_pforks = psub.add_parser("list-forks", parents=[p_partner_root], help="list disposable fork sessions (all_forks - all_primaries)")
     p_pforks.add_argument("--owner", dest="owner_id")
+    p_pforks.add_argument("--slot", default=None, help="optional slot filter (default: scan all slots)")
     p_pforks.add_argument("--json", dest="as_json", action="store_true")
+
+    # ---- roles (declarative multi-agent profiles & hot-swap overrides) ----
+    p_roles = sub.add_parser("roles", help="inspect declarative role/model/effort/weight profiles & overrides")
+    rsub = p_roles.add_subparsers(dest="rop", required=True)
+    p_rshow = rsub.add_parser("show", help="display resolved workflow profile")
+    p_rshow.add_argument("--profile", type=Path, help="path to .toml or .json roles profile")
+    p_rshow.add_argument("--override", action="append", default=[],
+                         help="hot-swap role fields: <role>=<provider>:<model>:<effort>:<weight> or <role>.<attr>=<val>")
+    p_rshow.add_argument("--focus", help="optional benchmark focus (overall|coding|reasoning|long_context|writing|multimodal, comma-combinable)")
+    p_rshow.add_argument("--benchmarks", type=Path, help="optional path to benchmarks.toml/.json")
+    p_rshow.add_argument("--json", dest="as_json", action="store_true")
+
+    # ---- weights (benchmark-driven capability weighting & dynamic Lead) ----
+    p_weights = sub.add_parser("weights", help="compute benchmark-driven capability weights and dynamic Lead assignment")
+    wsub = p_weights.add_subparsers(dest="wop", required=True)
+
+    p_wcat = wsub.add_parser("categories", help="list the 6 standard capability focus categories")
+    p_wcat.add_argument("--benchmarks", type=Path)
+    p_wcat.add_argument("--json", dest="as_json", action="store_true")
+
+    p_wshow = wsub.add_parser("show", help="inspect model benchmark scores")
+    p_wshow.add_argument("--benchmarks", type=Path)
+    p_wshow.add_argument("--model", help="filter to a single model name")
+    p_wshow.add_argument("--focus", help="filter/sort by capability focus category (comma-combinable)")
+    p_wshow.add_argument("--json", dest="as_json", action="store_true")
+
+    p_wrec = wsub.add_parser("recommend", help="recommend Softmax weights, dynamic Lead, and CLI overrides")
+    p_wrec.add_argument("--profile", type=Path, help="optional roles.toml/.json profile")
+    p_wrec.add_argument("--override", action="append", default=[], help="optional role overrides applied before weighting")
+    p_wrec.add_argument("--models", help="comma-separated model names instead of a profile")
+    p_wrec.add_argument("--focus", default="overall", help="capability focus (default: overall; supports comma combinations)")
+    p_wrec.add_argument("--benchmarks", type=Path)
+    p_wrec.add_argument("--temperature", type=float, default=None)
+    p_wrec.add_argument("--min-weight", type=float, default=None)
+    p_wrec.add_argument("--max-weight", type=float, default=None)
+    p_wrec.add_argument("--json", dest="as_json", action="store_true")
+
+    p_wupd = wsub.add_parser("update", help="validate and merge benchmark scores from JSON into TOML")
+    p_wupd.add_argument("--from-json", type=Path, required=True, help="JSON file with updated model scores")
+    p_wupd.add_argument("--output", type=Path, required=True, help="destination TOML file path")
+    p_wupd.add_argument("--base", type=Path, default=None, help="optional base benchmarks.toml to merge into")
+    p_wupd.add_argument("--json", dest="as_json", action="store_true")
+
+    # ---- panel (N>=2 blind analysis, tiered evidence-weighted arbitration, spec lock) ----
+    p_state_root = argparse.ArgumentParser(add_help=False)
+    p_state_root.add_argument("--state-root", type=Path, default=None,
+                              help="override state root directory (default: RELAY_HOME / ~/.agent-relay)")
+
+    p_panel = sub.add_parser("panel", help="multi-agent blind analysis, tiered arbitration, and spec locking")
+    nsub = p_panel.add_subparsers(dest="nop", required=True)
+
+    p_ninit = nsub.add_parser("init", parents=[p_state_root], help="initialize a new blind analysis panel")
+    p_ninit.add_argument("--brief", required=True, help="brief text or path to brief file")
+    p_ninit.add_argument("--repo", type=Path, required=True, help="target repository path")
+    p_ninit.add_argument("--owner", dest="owner_id", help="optional partner owner ID")
+    p_ninit.add_argument("--profile", type=Path, help="path to roles.toml/.json profile")
+    p_ninit.add_argument("--override", action="append", default=[])
+    p_ninit.add_argument("--focus", help="optional benchmark focus to auto-weight analysts and elect dynamic Lead")
+    p_ninit.add_argument("--benchmarks", type=Path, help="optional benchmarks.toml/.json path")
+    p_ninit.add_argument("--verify-cmd", help="optional deterministic verification command")
+    p_ninit.add_argument("--panel-id", help="optional explicit panel ID")
+
+    p_nsub = nsub.add_parser("submit-r1", parents=[p_state_root], help="submit validated R1 JSON for a role (e.g. host)")
+    p_nsub.add_argument("panel_id")
+    p_nsub.add_argument("--role", required=True)
+    p_nsub.add_argument("--file", dest="json_file", type=Path, required=True)
+    p_nsub.add_argument("--session-id")
+
+    p_nrun = nsub.add_parser("run-r1", parents=[p_state_root], help="run non-host R1 analysts in parallel (blind)")
+    p_nrun.add_argument("panel_id")
+    p_nrun.add_argument("--roles", action="append", default=[], help="comma-separated or repeated analyst role IDs")
+
+    p_narb = nsub.add_parser("arbitrate", parents=[p_state_root], help="run tiered evidence-weighted arbitration")
+    p_narb.add_argument("panel_id")
+    p_narb.add_argument("--auto-r2", action="store_true", help="automatically run R2 challenge when triggered")
+
+    p_nr2 = nsub.add_parser("challenge-r2", parents=[p_state_root], help="run or ingest Lead's Round-2 verification")
+    p_nr2.add_argument("panel_id")
+    p_nr2.add_argument("--file", dest="response_file", type=Path, help="optional pre-built R2 JSON response")
+
+    p_nres = nsub.add_parser("resolve-escalation", parents=[p_state_root], help="resolve an escalated panel")
+    p_nres.add_argument("panel_id")
+    p_nres.add_argument("--choice", choices=("lead", "challenger"), required=True)
+    p_nres.add_argument("--approach-id", help="optional explicit approach_id when >2 camps exist")
+    p_nres.add_argument("--note", default="")
+
+    p_nlock = nsub.add_parser("lock-spec", parents=[p_state_root], help="lock immutable spec.json/spec.md with SHA-256 digest")
+    p_nlock.add_argument("panel_id")
+
+    p_nst = nsub.add_parser("status", aliases=["show"], parents=[p_state_root], help="show panel state")
+    p_nst.add_argument("panel_id")
+    p_nst.add_argument("--json", dest="as_json", action="store_true")
+
+    # ---- pipeline (decoupled execution & read-only CLI review) ----
+    p_pipe = sub.add_parser("pipeline", help="execute locked spec in worktree and run read-only final review")
+    xsub = p_pipe.add_subparsers(dest="xop", required=True)
+
+    p_xexec = xsub.add_parser("execute", parents=[p_state_root], help="run Executor on locked spec via agent-relay")
+    p_xexec.add_argument("panel_id")
+    p_xexec.add_argument("--repo", type=Path)
+    p_xexec.add_argument("--sandbox", choices=roles.SANDBOX_MODES)
+    p_xexec.add_argument("--verify-policy", choices=roles.VERIFY_POLICIES)
+    p_xexec.add_argument("--verify-cmd")
+    p_xexec.add_argument("--override", action="append", default=[])
+    p_xexec.add_argument("--relay-bin")
+    p_xexec.add_argument("--timeout", type=int, default=None,
+                         help="daemon timeout in seconds (default: executor.timeout_sec or 1200)")
+
+    p_xatt = xsub.add_parser("attach", parents=[p_state_root], help="attach to an existing execution run without re-initializing")
+    p_xatt.add_argument("panel_id")
+    p_xatt.add_argument("--relay-bin")
+    p_xatt.add_argument("--timeout", type=int, default=None,
+                        help="daemon timeout in seconds (default: executor.timeout_sec or 1200)")
+
+    p_xaud = xsub.add_parser("audit-delegation", parents=[p_state_root], help="audit native subagent delegation in latest attempt stream")
+    p_xaud.add_argument("panel_id")
+    p_xaud.add_argument("--relay-bin")
+
+    p_xrev = xsub.add_parser("review", parents=[p_state_root], help="run automated read-only CLI Reviewer (with REVISE loop)")
+    p_xrev.add_argument("panel_id")
+    p_xrev.add_argument("--auto-approve-verify", action="store_true")
+    p_xrev.add_argument("--auto-land", action="store_true")
+    p_xrev.add_argument("--max-rounds", type=int, default=3)
+    p_xrev.add_argument("--commit-msg")
+    p_xrev.add_argument("--override", action="append", default=[])
+    p_xrev.add_argument("--relay-bin")
+    p_xrev.add_argument("--timeout", type=int, default=None,
+                        help="daemon timeout in seconds for REVISE turns (default: executor.timeout_sec or 1200)")
+
+    p_xst = xsub.add_parser("status", parents=[p_state_root], help="inspect combined panel & relay execution status")
+    p_xst.add_argument("panel_id")
+    p_xst.add_argument("--relay-bin")
+    p_xst.add_argument("--json", dest="as_json", action="store_true")
 
     # serve / demo
     p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
@@ -315,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
             w_prov = args.worker if args.worker in providers.load_providers() else "generic"
             w_spec = providers.get_provider(w_prov)
             w_caps = w_spec.get("capabilities") or {}
+            if args.worker_effort:
+                providers.translate_effort(w_prov, args.worker_effort)
             worker_session = providers.validate_session_id(args.worker_session, label="--worker-session")
             fork_from_session = providers.validate_session_id(args.fork_session, label="--fork-session")
             if worker_session is not None and fork_from_session is not None:
@@ -332,12 +479,14 @@ def main(argv: list[str] | None = None) -> int:
             consume_handoff = False
             consume_backflow = False
             if args.partner:
+                p_slot = args.partner_slot or partner.DEFAULT_SLOT
                 if worker_session is None and fork_from_session is None:
                     decision = partner.resolve_partner(
                         p_root,
                         args.partner,
                         mode=args.partner_mode,
                         provider=w_prov,
+                        slot=p_slot,
                     )
                     action = decision["action"]
                     reason = decision["reason"]
@@ -366,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                             partner_kind = "main"
                     partner_meta = {
                         "owner_id": args.partner,
+                        "slot": p_slot,
                         "mode": args.partner_mode,
                         "kind": partner_kind,
                         "action": action,
@@ -384,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                         partner_kind = "fork"
                     partner_meta = {
                         "owner_id": args.partner,
+                        "slot": p_slot,
                         "mode": args.partner_mode,
                         "kind": partner_kind,
                         "action": "resume" if worker_session else "fork",
@@ -408,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
                 "worker": {
                     "provider": w_prov,
                     "model": args.worker_model or w_spec.get("default_model"),
+                    "effort": args.worker_effort,
                     "cmd": args.worker_cmd,
                     "capabilities": w_caps,
                     "session_id": worker_session,
@@ -424,12 +576,13 @@ def main(argv: list[str] | None = None) -> int:
             }
             auto_cfg = None
             has_session_binding = bool(args.worker_session or args.fork_session or args.partner)
-            if args.worker_cwd or args.worker_cmd or args.worker_arg or ((args.worktree or has_session_binding) and w_prov != "manual"):
+            if args.worker_cwd or args.worker_cmd or args.worker_arg or args.worker_effort or ((args.worktree or has_session_binding) and w_prov != "manual"):
                 cwd = (args.repo or args.worker_cwd or Path.cwd()).resolve(strict=True)
                 auto_cfg = dict(
                     cwd=str(cwd),
                     provider=w_prov,
                     model=args.worker_model or w_spec.get("default_model"),
+                    effort=args.worker_effort,
                     cmd=args.worker_cmd,
                     sandbox=args.sandbox,
                     args=extra_args,
@@ -469,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
                     relay_run=str(run.resolve()) if partner_kind == "main" else None,
                     consume_handoff=consume_handoff,
                     consume_backflow=consume_backflow,
+                    slot=args.partner_slot or partner.DEFAULT_SLOT,
                 )
             print(run)
             return 0
@@ -677,9 +831,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "partner":
             p_root = args.partner_root.expanduser().resolve() if args.partner_root else config.partner_root()
             if args.pop == "resolve":
-                res = partner.resolve_partner(p_root, args.owner_id, mode=args.mode, provider=args.provider)
+                res = partner.resolve_partner(
+                    p_root, args.owner_id, mode=args.mode, provider=args.provider, slot=args.slot
+                )
             elif args.pop == "show":
-                res = partner.show_partner(p_root, args.owner_id)
+                res = (
+                    partner.list_owner_slots(p_root, args.owner_id)
+                    if args.all_slots
+                    else partner.show_partner(p_root, args.owner_id, slot=args.slot)
+                )
             elif args.pop == "record-launch":
                 res = partner.record_launch(
                     p_root,
@@ -693,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
                     status_file=args.status_file,
                     consume_handoff=args.consume_handoff,
                     consume_backflow=args.consume_backflow,
+                    slot=args.slot,
                 )
             elif args.pop == "record-finish":
                 res = partner.record_finish(
@@ -704,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
                     task_ref=args.task_ref,
                     backflow=args.backflow,
                     clear_active=args.clear_active,
+                    slot=args.slot,
                 )
             elif args.pop == "prepare-handoff":
                 res = partner.prepare_handoff(
@@ -713,13 +875,194 @@ def main(argv: list[str] | None = None) -> int:
                     summary=args.summary,
                     handoff_file=args.handoff_file,
                     provider=args.provider,
+                    slot=args.slot,
+                    all_slots=args.all_slots,
                 )
             elif args.pop == "reset":
-                res = partner.reset_partner(p_root, args.owner_id, clear_handoff=args.clear_handoff)
+                res = partner.reset_partner(
+                    p_root, args.owner_id, clear_handoff=args.clear_handoff, slot=args.slot
+                )
             elif args.pop == "list-forks":
-                res = partner.list_forks(p_root, owner_id=args.owner_id)
+                res = partner.list_forks(p_root, owner_id=args.owner_id, slot=args.slot)
             else:
                 raise ValueError(f"Unknown partner subcommand: {args.pop}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "roles":
+            if args.rop == "show":
+                pre_ov, post_ov = roles.split_overrides_for_focus(args.override)
+                prof = roles.load_profile(args.profile, overrides=(pre_ov if args.focus else args.override))
+                rec = None
+                if args.focus:
+                    prof, rec = weights.apply_focus_weights(
+                        prof, focus=args.focus, benchmarks_path=args.benchmarks
+                    )
+                    if post_ov:
+                        prof = prof.apply_overrides(post_ov)
+                if args.as_json:
+                    out = prof.summary_dict()
+                    if rec is not None:
+                        out["weight_recommendation"] = rec
+                    print(json.dumps(out, ensure_ascii=False, indent=2))
+                else:
+                    print(roles.format_roles_table(prof))
+                    if rec is not None:
+                        print("")
+                        print(f"Benchmark focus applied: {rec['focus']} (snapshot={rec.get('snapshot_date') or '-'}, lead={rec['lead_role_id']})")
+                return 0
+
+        if args.command == "weights":
+            if args.wop == "categories":
+                doc = weights.load_benchmarks(args.benchmarks)
+                if args.as_json:
+                    print(json.dumps({
+                        "snapshot_date": doc["meta"].get("snapshot_date"),
+                        "source": doc["source"],
+                        "categories": doc["categories"],
+                    }, ensure_ascii=False, indent=2))
+                else:
+                    print(weights.format_categories_table(doc))
+                return 0
+            if args.wop == "show":
+                doc = weights.load_benchmarks(args.benchmarks)
+                if args.as_json:
+                    if args.model:
+                        mk, entry = weights._lookup_model_entry(doc["models"], args.model)
+                        if not mk or entry is None:
+                            raise ValueError(f"Model {args.model!r} not found in benchmarks")
+                        payload = {"source": doc["source"], "meta": doc["meta"], "model": mk, "scores": entry}
+                    else:
+                        payload = doc
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
+                else:
+                    print(weights.format_benchmarks_table(doc, focus=args.focus, model=args.model))
+                return 0
+            if args.wop == "recommend":
+                if args.models:
+                    model_list = [m.strip() for m in args.models.split(",") if m.strip()]
+                    rec = weights.recommend_for_models(
+                        model_list,
+                        focus=args.focus,
+                        benchmarks_path=args.benchmarks,
+                        temperature=args.temperature,
+                        min_weight=args.min_weight,
+                        max_weight=args.max_weight,
+                    )
+                else:
+                    prof = roles.load_profile(args.profile, overrides=args.override)
+                    rec = weights.recommend_weights(
+                        prof.analysts,
+                        focus=args.focus,
+                        benchmarks_path=args.benchmarks or prof.benchmarks.file,
+                        temperature=args.temperature if args.temperature is not None else prof.benchmarks.temperature,
+                        min_weight=args.min_weight if args.min_weight is not None else prof.benchmarks.min_weight,
+                        max_weight=args.max_weight if args.max_weight is not None else prof.benchmarks.max_weight,
+                    )
+                if args.as_json:
+                    print(json.dumps(rec, ensure_ascii=False, indent=2))
+                else:
+                    print(weights.format_recommendation_table(rec))
+                return 0
+            if args.wop == "update":
+                res = weights.update_benchmarks(
+                    from_json=args.from_json,
+                    output=args.output,
+                    base_path=args.base,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+
+        if args.command == "panel":
+            sroot = args.state_root.expanduser().resolve() if args.state_root else config.relay_home()
+            if args.nop == "init":
+                res = panel.init_panel(
+                    sroot,
+                    brief=args.brief,
+                    repo=args.repo,
+                    owner_id=args.owner_id,
+                    profile=args.profile,
+                    overrides=args.override,
+                    focus=args.focus,
+                    benchmarks_path=args.benchmarks,
+                    verify_cmd=args.verify_cmd,
+                    panel_id=args.panel_id,
+                )
+            elif args.nop == "submit-r1":
+                res = panel.submit_r1(
+                    sroot,
+                    args.panel_id,
+                    role_id=args.role,
+                    json_file=args.json_file,
+                    session_id=args.session_id,
+                )
+            elif args.nop == "run-r1":
+                role_list = [x.strip() for item in (args.roles or []) for x in item.split(",") if x.strip()]
+                res = panel.run_r1(sroot, args.panel_id, role_ids=role_list or None)
+            elif args.nop == "arbitrate":
+                res = panel.arbitrate(sroot, args.panel_id, auto_r2=args.auto_r2)
+            elif args.nop == "challenge-r2":
+                res = panel.challenge_r2(sroot, args.panel_id, response_file=args.response_file)
+            elif args.nop == "resolve-escalation":
+                res = panel.resolve_escalation(
+                    sroot,
+                    args.panel_id,
+                    choice=args.choice,
+                    note=args.note,
+                    approach_id=args.approach_id,
+                )
+            elif args.nop == "lock-spec":
+                res = panel.lock_spec(sroot, args.panel_id)
+            elif args.nop in ("status", "show"):
+                res = panel.panel_status(sroot, args.panel_id)
+            else:
+                raise ValueError(f"Unknown panel subcommand: {args.nop}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "pipeline":
+            sroot = args.state_root.expanduser().resolve() if args.state_root else config.relay_home()
+            if args.xop == "execute":
+                res = pipeline.execute_panel(
+                    sroot,
+                    args.panel_id,
+                    repo=args.repo,
+                    sandbox=args.sandbox,
+                    verify_policy=args.verify_policy,
+                    verify_cmd=args.verify_cmd,
+                    timeout=args.timeout,
+                    overrides=args.override,
+                    relay_bin=args.relay_bin,
+                )
+            elif args.xop == "attach":
+                res = pipeline.attach_panel(
+                    sroot,
+                    args.panel_id,
+                    timeout=args.timeout,
+                    relay_bin=args.relay_bin,
+                )
+            elif args.xop == "audit-delegation":
+                res = pipeline.audit_delegation(
+                    sroot,
+                    args.panel_id,
+                    relay_bin=args.relay_bin,
+                )
+            elif args.xop == "review":
+                res = pipeline.review_panel(
+                    sroot,
+                    args.panel_id,
+                    auto_approve_verify=args.auto_approve_verify,
+                    auto_land=args.auto_land,
+                    max_rounds=args.max_rounds,
+                    commit_msg=args.commit_msg,
+                    overrides=args.override,
+                    timeout=args.timeout,
+                    relay_bin=args.relay_bin,
+                )
+            elif args.xop == "status":
+                res = pipeline.pipeline_status(sroot, args.panel_id, relay_bin=args.relay_bin)
+            else:
+                raise ValueError(f"Unknown pipeline subcommand: {args.xop}")
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -738,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "demo":
             demo.run_demo(keep=args.keep)
             return 0
-    except (ValueError, OSError, TimeoutError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, TimeoutError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))
     return 0
 

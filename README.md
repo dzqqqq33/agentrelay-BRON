@@ -17,6 +17,7 @@ Most multi-agent frameworks force you into a database, cloud platform, or single
 5. **Permission-gated verification (`--verify-policy off | ask | auto`)**: Runs deterministic tests (`pytest`, `ruff`, `tsc`) **outside the board lock** in a detached temp worktree on the locked delivery SHA with all model API keys stripped. Stale SHA results can never satisfy `ACCEPT` for a newer delivery.
 6. **Non-interrupting soft-steering (`relay steer`)**: Queue mid-run guidance (`queued -> injected -> addressed`) without killing the active agent; reviewers cannot silently `ACCEPT` past unaddressed user steering.
 7. **Zero-token standalone Web UI (`relay serve`)**: Pure-stdlib loopback server sharing a vendor-agnostic HTML/CSS/JS dashboard (plus an optional Antigravity side-pane plugin under `integrations/antigravity/`).
+8. **Modular roles, benchmark capability weighting & decoupled pipeline (`relay roles / weights / panel / pipeline`)**: Declarative `roles.toml` with CLI `--override` hot-swaps, 6-category benchmark Softmax weighting (`overall` default, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`) with dynamic Lead election, N≥2 blind analysis with tiered evidence-weighted arbitration, SHA-256 locked specs, and dual execution modes (`separate_session` with automated read-only CLI reviewer or `in_session_subagent` with rollout-backed delegation audit).
 
 ---
 
@@ -25,6 +26,7 @@ Most multi-agent frameworks force you into a database, cloud platform, or single
 | Scenario | Recommended Mode | Why |
 | --- | --- | --- |
 | Collaborative analysis, joint debugging, build-and-review loops, or gated verification | **`agent-relay` (default)** | Ordered `--at <rev>` gates, SHA-locked worktrees, `steer` soft-steering, zero-token live observability, and automatic `--partner` session reuse. |
+| Multi-agent (N≥2) blind design + benchmark weighting + decoupled execution & CLI review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Dynamic benchmark Softmax weights & Lead switching across 6 capability categories, tiered evidence-weighted arbitration, SHA-256 locked specs, and `separate_session` or audited `in_session_subagent` execution. |
 | Structured cross-model debate (logic, design, or methodology disagreement) | **R1 Double-Blind → `agent-relay`** ([`cross-model-debate`](skills/cross-model-debate/SKILL.md)) | `relay partner resolve --mode debate` isolates Peer R1 in a fork so R1 stays blind; substantive conflicts then move onto an `agent-relay` board (`--worker-session <r1_peer_sid>`) and backflow conclusions to the main partner. |
 | Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Minimal overhead; still coordinate with `relay partner resolve / record-launch / record-finish` so concurrent dispatches never corrupt the primary partner session. |
 | Homogeneous same-platform parallel subtasks | **Host-native subagents** (or `relay helper` inside a relay run) | Fast fan-out inside one vendor; use `relay helper` when a relay worker needs cross-vendor or Git-worktree-isolated depth-1 helpers. |
@@ -150,8 +152,52 @@ relay partner prepare-handoff \
 relay init --worker codex --worker-session <existing_sid> --worktree --repo /path/to/your/repo <<< "..."
 relay init --worker claude --fork-session <source_sid> --worktree --repo /path/to/your/repo <<< "..."
 
-# Safe fork hygiene (always computes `selected_forks - all_primaries` globally):
+# Safe fork hygiene (always computes `selected_forks - all_primaries` globally across all slots):
 relay partner list-forks --json
+```
+
+---
+
+## Modular Roles, Capability Weighting & Panel Pipeline
+
+Compose N≥2 analysts, an isolated executor, and a read-only CLI reviewer declaratively in `roles.toml` (see [configs/roles.example.toml](configs/roles.example.toml)) and weight analysts dynamically from [configs/benchmarks.example.toml](configs/benchmarks.example.toml):
+
+```bash
+# 1. Inspect 6 capability dimensions (default: overall) & preview dynamic Lead switching
+relay weights categories
+relay weights recommend --profile configs/roles.example.toml --focus coding
+relay weights recommend --profile configs/roles.example.toml --focus writing,long_context
+
+# 2. Hot-swap any role or attribute via --override (zero TOML edits)
+relay roles show --profile configs/roles.example.toml \
+  --override analysis.challenger=gemini:gemini-2.5-pro:high \
+  --focus long_context
+
+# 3. Run N>=2 blind R1 analysis -> tiered evidence-weighted arbitration -> SHA-256 locked spec
+PANEL=$(relay panel init \
+  --brief "Refactor scheduler retry loop and add regression coverage." \
+  --repo /path/to/your/repo --owner workspace-alpha \
+  --profile configs/roles.example.toml --focus coding \
+  --verify-cmd "pytest -q" | python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
+relay panel submit-r1 "$PANEL" --role analysis.host --file host_r1.json
+relay panel run-r1 "$PANEL"
+relay panel arbitrate "$PANEL"
+relay panel lock-spec "$PANEL"
+
+# 4. Execute in `separate_session` mode (default) + automated read-only CLI review & landing
+relay pipeline execute "$PANEL"
+relay pipeline review "$PANEL" --auto-approve-verify --auto-land
+
+# Or hot-swap execution to `in_session_subagent` (reuse bound lead session + audit delegation):
+relay pipeline execute "$PANEL" \
+  --override execution.worker.dispatch_mode=in_session_subagent \
+  --override execution.worker.delegate_model=gpt-5-codex \
+  --override execution.worker.delegate_effort=xhigh \
+  --override execution.worker.partner_slot=analysis.lead
+relay pipeline audit-delegation "$PANEL"
+
+# Refresh benchmark scores anytime from JSON:
+relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.toml
 ```
 
 ---
@@ -211,4 +257,7 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 - **Antigravity native side-pane integration**:
   - [integrations/antigravity/README.md](integrations/antigravity/README.md) — setup, best-fit scenarios, plugin boundaries, env vars, and `--agy-reviewer` / `--notify-cmd` wiring.
   - [integrations/antigravity/skills/relay-panel/SKILL.md](integrations/antigravity/skills/relay-panel/SKILL.md) — Antigravity host skill for opening the zero-token `relay-panel` side pane.
-- **Provider templates**: [configs/providers.example.toml](configs/providers.example.toml).
+- **Configuration templates**:
+  - [configs/providers.example.toml](configs/providers.example.toml) — provider endpoints & secret env mapping.
+  - [configs/roles.example.toml](configs/roles.example.toml) — modular multi-agent roles (`separate_session` & `in_session_subagent` modes).
+  - [configs/benchmarks.example.toml](configs/benchmarks.example.toml) — date-stamped 6-category public model benchmark snapshot.

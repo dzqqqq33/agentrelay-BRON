@@ -1,0 +1,128 @@
+# Public model capability benchmark snapshot for `relay weights` dynamic analyst weighting.
+#
+# Transparency & Refresh Policy:
+# - Scores are normalized on a 0-100 composite reference scale intended ONLY for relative
+#   temperature Softmax weighting (bounded to [min_weight, max_weight], sum == 1.0) and dynamic
+#   Lead election across analysts. They are NOT authoritative single-benchmark leaderboard numbers.
+# - Any model absent from this file is honestly reported as `unranked` and given a safe
+#   conservative fallback weight (never silently fabricated).
+# - Customize or refresh scores anytime without touching code:
+#     relay weights update --from-json my_scores.json --output ~/.agent-relay/benchmarks.toml
+#   Or pass `--benchmarks /path/to/custom.toml` (or set `RELAY_BENCHMARKS_FILE`).
+
+[meta]
+snapshot_date = "2026-12-01"
+description = "Date-stamped public model benchmark reference snapshot across 6 capability dimensions."
+sources = [
+  "SWE-bench Verified",
+  "LiveCodeBench",
+  "GPQA Diamond",
+  "Chatbot Arena",
+  "MMMU",
+  "Long-Context Benchmarks",
+]
+notes = "Relative 0-100 reference scores for bounded Softmax analyst weighting. Refresh anytime via `relay weights update`."
+
+[defaults]
+focus = "overall"
+temperature = 10.0
+min_weight = 0.15
+max_weight = 0.80
+
+[categories]
+overall = "Balanced general capability across coding, reasoning, long-context, writing, and multimodal tasks (zero-click default)"
+coding = "Repository-level coding, debugging, refactoring, and software engineering"
+reasoning = "Formal logic, mathematics, proofs, and multi-step algorithmic analysis"
+long_context = "Large-codebase synthesis, cross-file recall, and long-document comprehension"
+writing = "Technical specifications, documentation quality, and structured communication"
+multimodal = "Diagrams, screenshots, plots, UI inspection, and vision-language understanding"
+
+[models."gpt-5-codex"]
+provider = "codex"
+overall = 90.0
+coding = 94.0
+reasoning = 91.0
+long_context = 86.0
+writing = 85.0
+multimodal = 84.0
+
+[models."gpt-5"]
+provider = "codex"
+overall = 90.5
+coding = 91.5
+reasoning = 90.5
+long_context = 87.5
+writing = 89.0
+multimodal = 90.0
+
+[models."o3"]
+provider = "codex"
+overall = 89.0
+coding = 91.0
+reasoning = 95.0
+long_context = 85.0
+writing = 84.0
+multimodal = 86.0
+
+[models."claude-opus-4-5"]
+provider = "claude"
+overall = 91.0
+coding = 92.0
+reasoning = 90.0
+long_context = 89.0
+writing = 94.0
+multimodal = 88.0
+
+[models."claude-sonnet-4-5"]
+provider = "claude"
+overall = 88.5
+coding = 90.0
+reasoning = 87.5
+long_context = 88.0
+writing = 92.0
+multimodal = 86.0
+
+[models."gemini-2.5-pro"]
+provider = "gemini"
+overall = 89.5
+coding = 87.0
+reasoning = 89.0
+long_context = 95.0
+writing = 87.0
+multimodal = 94.0
+
+[models."deepseek-reasoner"]
+provider = "deepseek"
+overall = 86.5
+coding = 86.0
+reasoning = 92.0
+long_context = 83.0
+writing = 82.0
+multimodal = 76.0
+
+[models."deepseek-chat"]
+provider = "deepseek"
+overall = 83.0
+coding = 84.5
+reasoning = 82.0
+long_context = 82.0
+writing = 84.0
+multimodal = 74.0
+
+[models."glm-4.7"]
+provider = "glm"
+overall = 84.0
+coding = 85.0
+reasoning = 84.0
+long_context = 84.0
+writing = 85.0
+multimodal = 82.0
+
+[models."kimi-k2-thinking"]
+provider = "kimi"
+overall = 85.0
+coding = 85.5
+reasoning = 88.0
+long_context = 87.0
+writing = 83.5
+multimodal = 79.0

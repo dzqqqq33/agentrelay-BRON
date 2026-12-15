@@ -1,4 +1,4 @@
-"""Provider-agnostic 1:1 long-lived partner session binding, busy detection, fork tracking, and handoff."""
+"""Provider-agnostic 1:1 (and multi-slot) long-lived partner session binding, busy detection, fork tracking, and handoff."""
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,7 +9,9 @@ import re
 from . import providers, runtime, store
 
 SCHEMA_VERSION = 1
-RESOLVE_MODES = ("relay", "dispatch", "debate", "handoff")
+DEFAULT_SLOT = "default"
+RESOLVE_MODES = ("relay", "dispatch", "debate", "panel_r1", "review", "handoff")
+ISOLATED_MODES = frozenset(("debate", "panel_r1"))
 LAUNCH_KINDS = ("main", "fork")
 TASK_GRACE_SECONDS = 30.0
 MAX_BACKFLOW_NOTES = 50
@@ -18,15 +20,30 @@ _TERMINAL_LINE_RE = re.compile(r"\b(finished|completed|done|failed|cancelled|sto
 _SESSION_TOKEN_RE = re.compile(r"\bsession(?:_id)?=([^\s,;]+)")
 
 
-def _validate_owner_id(owner_id: str) -> str:
-    if not isinstance(owner_id, str):
-        raise ValueError("owner_id must be a string")
-    cleaned = owner_id.strip()
+def _validate_token(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    cleaned = value.strip()
     if not 1 <= len(cleaned) <= 256:
-        raise ValueError("owner_id must be 1–256 non-empty characters")
+        raise ValueError(f"{label} must be 1–256 non-empty characters")
     if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
-        raise ValueError("owner_id must not contain control characters")
+        raise ValueError(f"{label} must not contain control characters")
     return cleaned
+
+
+def _validate_owner_id(owner_id: str) -> str:
+    return _validate_token(owner_id, "owner_id")
+
+
+def _validate_slot(slot: str | None) -> str:
+    if slot is None:
+        return DEFAULT_SLOT
+    if not isinstance(slot, str):
+        raise ValueError("slot must be a string")
+    cleaned = slot.strip()
+    if not cleaned:
+        return DEFAULT_SLOT
+    return _validate_token(cleaned, "slot")
 
 
 def safe_owner_id(owner_id: str) -> str:
@@ -37,27 +54,46 @@ def safe_owner_id(owner_id: str) -> str:
     return f"{prefix}_{digest}"
 
 
+def safe_slot_id(slot: str) -> str:
+    """Sanitize slot into a collision-resistant, path-traversal-safe filename component."""
+    cleaned = _validate_slot(slot)
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("._-")[:40] or "slot"
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_{digest}"
+
+
 def partners_dir(root: Path) -> Path:
     return Path(root).expanduser().resolve() / "partners"
 
 
-def partner_path(root: Path, owner_id: str) -> Path:
+def partner_path(root: Path, owner_id: str, slot: str = DEFAULT_SLOT) -> Path:
     base = partners_dir(root)
-    stem = safe_owner_id(owner_id)
-    target = (base / f"{stem}.json").resolve()
+    norm_slot = _validate_slot(slot)
+    owner_stem = safe_owner_id(owner_id)
+    if norm_slot == DEFAULT_SLOT:
+        fname = f"{owner_stem}.json"
+    else:
+        fname = f"{owner_stem}__{safe_slot_id(norm_slot)}.json"
+    target = (base / fname).resolve()
     if not target.is_relative_to(base):
-        raise ValueError(f"Unsafe partner path resolved for owner_id={owner_id!r}")
+        raise ValueError(f"Unsafe partner path resolved for owner_id={owner_id!r}, slot={norm_slot!r}")
     return target
 
 
-def _lock_name(owner_id: str) -> str:
-    return f".{safe_owner_id(owner_id)}.lock"
+def _lock_name(owner_id: str, slot: str = DEFAULT_SLOT) -> str:
+    norm_slot = _validate_slot(slot)
+    owner_stem = safe_owner_id(owner_id)
+    if norm_slot == DEFAULT_SLOT:
+        return f".{owner_stem}.lock"
+    return f".{owner_stem}__{safe_slot_id(norm_slot)}.lock"
 
 
-def _default_record(owner_id: str, provider: str | None = None) -> dict:
+def _default_record(owner_id: str, provider: str | None = None, *, slot: str = DEFAULT_SLOT) -> dict:
+    norm_slot = _validate_slot(slot)
     return {
         "version": SCHEMA_VERSION,
         "owner_id": owner_id,
+        "slot": norm_slot,
         "provider": provider or "codex",
         "partner_session_id": None,
         "active_relay_run": None,
@@ -71,12 +107,20 @@ def _default_record(owner_id: str, provider: str | None = None) -> dict:
     }
 
 
-def _normalize_record(raw: dict, owner_id: str, fallback_provider: str | None = None) -> dict:
-    rec = _default_record(owner_id, fallback_provider)
+def _normalize_record(
+    raw: dict,
+    owner_id: str,
+    fallback_provider: str | None = None,
+    *,
+    slot: str = DEFAULT_SLOT,
+) -> dict:
+    norm_slot = _validate_slot(slot)
+    rec = _default_record(owner_id, fallback_provider, slot=norm_slot)
     if isinstance(raw, dict):
         rec.update(raw)
     rec["version"] = SCHEMA_VERSION
     rec["owner_id"] = owner_id
+    rec["slot"] = norm_slot
     if not rec.get("provider"):
         rec["provider"] = fallback_provider or "codex"
     if not isinstance(rec.get("fork_sessions"), list):
@@ -86,21 +130,30 @@ def _normalize_record(raw: dict, owner_id: str, fallback_provider: str | None = 
     return rec
 
 
-def _read_record(root: Path, owner_id: str, fallback_provider: str | None = None) -> tuple[dict, bool]:
-    path = partner_path(root, owner_id)
+def _read_record(
+    root: Path,
+    owner_id: str,
+    fallback_provider: str | None = None,
+    *,
+    slot: str = DEFAULT_SLOT,
+) -> tuple[dict, bool]:
+    norm_slot = _validate_slot(slot)
+    path = partner_path(root, owner_id, slot=norm_slot)
     if not path.is_file():
-        return _default_record(owner_id, fallback_provider), False
+        return _default_record(owner_id, fallback_provider, slot=norm_slot), False
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return _default_record(owner_id, fallback_provider), False
-    return _normalize_record(raw, owner_id, fallback_provider), True
+        return _default_record(owner_id, fallback_provider, slot=norm_slot), False
+    return _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot), True
 
 
-def _write_record(root: Path, owner_id: str, rec: dict) -> None:
+def _write_record(root: Path, owner_id: str, rec: dict, *, slot: str = DEFAULT_SLOT) -> None:
+    norm_slot = _validate_slot(slot)
     rec["version"] = SCHEMA_VERSION
+    rec["slot"] = norm_slot
     rec["updated_at"] = store.timestamp()
-    path = partner_path(root, owner_id)
+    path = partner_path(root, owner_id, slot=norm_slot)
     store.atomic_write(path, json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -313,14 +366,15 @@ def refresh_busy_state(root: Path, rec: dict) -> dict:
     }
 
 
-def show_partner(root: Path, owner_id: str) -> dict:
+def show_partner(root: Path, owner_id: str, *, slot: str = DEFAULT_SLOT) -> dict:
     owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
     pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id)):
-        rec, exists = _read_record(root, owner_id)
+    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
+        rec, exists = _read_record(root, owner_id, slot=norm_slot)
         busy_info = refresh_busy_state(root, rec)
         if exists and busy_info["changed"]:
-            _write_record(root, owner_id, rec)
+            _write_record(root, owner_id, rec, slot=norm_slot)
         out = dict(rec)
         out["exists"] = exists
         out["busy"] = busy_info["busy"]
@@ -329,22 +383,43 @@ def show_partner(root: Path, owner_id: str) -> dict:
         return out
 
 
+def list_owner_slots(root: Path, owner_id: str) -> list[dict]:
+    """List all persisted partner slots for owner_id with refreshed busy state."""
+    owner_id = _validate_owner_id(owner_id)
+    pdir = partners_dir(root)
+    slots: set[str] = set()
+    if pdir.is_dir():
+        for fp in sorted(pdir.glob("*.json")):
+            if fp.name.startswith("."):
+                continue
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw.get("owner_id") == owner_id:
+                s_val = raw.get("slot") or DEFAULT_SLOT
+                slots.add(str(s_val))
+    return [show_partner(root, owner_id, slot=s) for s in sorted(slots)]
+
+
 def resolve_partner(
     root: Path,
     owner_id: str,
     *,
     mode: str = "relay",
     provider: str | None = None,
+    slot: str = DEFAULT_SLOT,
 ) -> dict:
     owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
     if mode not in RESOLVE_MODES:
         raise ValueError(f"Invalid partner mode {mode!r} (expected one of {RESOLVE_MODES})")
     pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id)):
-        rec, exists = _read_record(root, owner_id, fallback_provider=provider)
+    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
+        rec, exists = _read_record(root, owner_id, fallback_provider=provider, slot=norm_slot)
         busy_info = refresh_busy_state(root, rec)
         if exists and busy_info["changed"]:
-            _write_record(root, owner_id, rec)
+            _write_record(root, owner_id, rec, slot=norm_slot)
 
         eff_provider = provider or rec.get("provider") or "codex"
         spec = providers.get_provider(eff_provider)
@@ -355,6 +430,7 @@ def resolve_partner(
 
         decision = {
             "owner_id": owner_id,
+            "slot": norm_slot,
             "mode": mode,
             "provider": eff_provider,
             "capabilities": {"resume": supports_resume, "fork": supports_fork},
@@ -373,20 +449,20 @@ def resolve_partner(
         }
 
         if not sid:
-            if rec.get("inherit_handoff"):
+            if rec.get("inherit_handoff") and mode != "panel_r1":
                 decision["action"] = "new_with_handoff"
                 decision["reason"] = "lazy_handoff_pending"
                 decision["inherit_handoff"] = rec["inherit_handoff"]
             else:
                 decision["action"] = "new"
-                decision["reason"] = "no_partner_session"
+                decision["reason"] = "panel_r1_no_partner_session" if mode == "panel_r1" else "no_partner_session"
         elif not supports_resume:
             decision["action"] = "new"
             decision["reason"] = "provider_no_resume"
-        elif mode == "debate":
+        elif mode in ISOLATED_MODES:
             if supports_fork:
                 decision["action"] = "fork"
-                decision["reason"] = "debate_isolated_r1"
+                decision["reason"] = "debate_isolated_r1" if mode == "debate" else f"{mode}_isolated"
                 decision["fork_from_session"] = sid
             else:
                 decision["action"] = "new"
@@ -421,8 +497,10 @@ def record_launch(
     status_file: str | None = None,
     consume_handoff: bool = False,
     consume_backflow: bool = False,
+    slot: str = DEFAULT_SLOT,
 ) -> dict:
     owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
     if kind not in LAUNCH_KINDS:
         raise ValueError(f"Invalid launch kind {kind!r} (expected one of {LAUNCH_KINDS})")
     if provider is not None:
@@ -432,8 +510,8 @@ def record_launch(
         raise ValueError("pid must be a positive integer")
 
     pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id)):
-        rec, _ = _read_record(root, owner_id, fallback_provider=provider)
+    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
+        rec, _ = _read_record(root, owner_id, fallback_provider=provider, slot=norm_slot)
         refresh_busy_state(root, rec)
         if provider:
             rec["provider"] = provider
@@ -459,7 +537,7 @@ def record_launch(
             if session_id and session_id != rec.get("partner_session_id"):
                 if session_id not in rec["fork_sessions"]:
                     rec["fork_sessions"].append(session_id)
-        _write_record(root, owner_id, rec)
+        _write_record(root, owner_id, rec, slot=norm_slot)
         return dict(rec)
 
 
@@ -481,16 +559,18 @@ def record_finish(
     task_ref: str | None = None,
     backflow: str | None = None,
     clear_active: bool = False,
+    slot: str = DEFAULT_SLOT,
 ) -> dict:
     owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
     if kind not in LAUNCH_KINDS:
         raise ValueError(f"Invalid finish kind {kind!r} (expected one of {LAUNCH_KINDS})")
     session_id = providers.validate_session_id(session_id, label="session_id")
     bf_text = store.bounded_text(backflow, limit=2000) if (backflow is not None and backflow.strip()) else None
 
     pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id)):
-        rec, _ = _read_record(root, owner_id)
+    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
+        rec, _ = _read_record(root, owner_id, slot=norm_slot)
         if kind == "main":
             if session_id:
                 rec["partner_session_id"] = session_id
@@ -520,7 +600,44 @@ def record_finish(
                 })
                 if len(notes) > MAX_BACKFLOW_NOTES:
                     rec["pending_backflow"] = notes[-MAX_BACKFLOW_NOTES:]
-        _write_record(root, owner_id, rec)
+        _write_record(root, owner_id, rec, slot=norm_slot)
+        return dict(rec)
+
+
+def _prepare_handoff_single(
+    root: Path,
+    *,
+    old_owner: str,
+    new_owner: str,
+    slot: str,
+    clean_summary: str | None,
+    handoff_file: str | None,
+    provider: str | None,
+) -> dict:
+    pdir = partners_dir(root)
+    old_sid = None
+    old_provider = None
+    with store.locked(pdir, name=_lock_name(old_owner, slot=slot)):
+        old_rec, old_exists = _read_record(root, old_owner, slot=slot)
+        if old_exists:
+            old_sid = _valid_sid_or_none(old_rec.get("partner_session_id"))
+            old_provider = old_rec.get("provider")
+
+    with store.locked(pdir, name=_lock_name(new_owner, slot=slot)):
+        rec, _ = _read_record(root, new_owner, fallback_provider=provider or old_provider, slot=slot)
+        rec["provider"] = provider or old_provider or rec.get("provider") or "codex"
+        rec["partner_session_id"] = None
+        rec["previous_partner_session_id"] = old_sid
+        rec["previous_owner_id"] = old_owner
+        rec["inherit_handoff"] = {
+            "from_owner_id": old_owner,
+            "from_slot": slot,
+            "from_session_id": old_sid,
+            "handoff_file": str(handoff_file) if handoff_file else None,
+            "summary": clean_summary,
+            "created_at": store.timestamp(),
+        }
+        _write_record(root, new_owner, rec, slot=slot)
         return dict(rec)
 
 
@@ -532,6 +649,8 @@ def prepare_handoff(
     summary: str | None = None,
     handoff_file: str | None = None,
     provider: str | None = None,
+    slot: str = DEFAULT_SLOT,
+    all_slots: bool = False,
 ) -> dict:
     old_owner = _validate_owner_id(old_owner)
     new_owner = _validate_owner_id(new_owner)
@@ -541,37 +660,52 @@ def prepare_handoff(
         providers.get_provider(provider)
     clean_summary = store.bounded_text(summary, limit=4000) if (summary is not None and summary.strip()) else None
 
-    pdir = partners_dir(root)
-    old_sid = None
-    old_provider = None
-    with store.locked(pdir, name=_lock_name(old_owner)):
-        old_rec, old_exists = _read_record(root, old_owner)
-        if old_exists:
-            old_sid = _valid_sid_or_none(old_rec.get("partner_session_id"))
-            old_provider = old_rec.get("provider")
+    if not all_slots:
+        norm_slot = _validate_slot(slot)
+        return _prepare_handoff_single(
+            root,
+            old_owner=old_owner,
+            new_owner=new_owner,
+            slot=norm_slot,
+            clean_summary=clean_summary,
+            handoff_file=handoff_file,
+            provider=provider,
+        )
 
-    with store.locked(pdir, name=_lock_name(new_owner)):
-        rec, _ = _read_record(root, new_owner, fallback_provider=provider or old_provider)
-        rec["provider"] = provider or old_provider or rec.get("provider") or "codex"
-        rec["partner_session_id"] = None
-        rec["previous_partner_session_id"] = old_sid
-        rec["previous_owner_id"] = old_owner
-        rec["inherit_handoff"] = {
-            "from_owner_id": old_owner,
-            "from_session_id": old_sid,
-            "handoff_file": str(handoff_file) if handoff_file else None,
-            "summary": clean_summary,
-            "created_at": store.timestamp(),
-        }
-        _write_record(root, new_owner, rec)
-        return dict(rec)
+    existing = list_owner_slots(root, old_owner)
+    target_slots = [str(item.get("slot") or DEFAULT_SLOT) for item in existing] or [DEFAULT_SLOT]
+    records: dict[str, dict] = {}
+    for s_name in target_slots:
+        records[s_name] = _prepare_handoff_single(
+            root,
+            old_owner=old_owner,
+            new_owner=new_owner,
+            slot=s_name,
+            clean_summary=clean_summary,
+            handoff_file=handoff_file,
+            provider=provider,
+        )
+    return {
+        "old_owner": old_owner,
+        "new_owner": new_owner,
+        "all_slots": True,
+        "slots": target_slots,
+        "records": records,
+    }
 
 
-def reset_partner(root: Path, owner_id: str, *, clear_handoff: bool = False) -> dict:
+def reset_partner(
+    root: Path,
+    owner_id: str,
+    *,
+    clear_handoff: bool = False,
+    slot: str = DEFAULT_SLOT,
+) -> dict:
     owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
     pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id)):
-        rec, _ = _read_record(root, owner_id)
+    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
+        rec, _ = _read_record(root, owner_id, slot=norm_slot)
         old_sid = _valid_sid_or_none(rec.get("partner_session_id"))
         if old_sid:
             rec["previous_partner_session_id"] = old_sid
@@ -581,17 +715,18 @@ def reset_partner(root: Path, owner_id: str, *, clear_handoff: bool = False) -> 
         if clear_handoff:
             rec["inherit_handoff"] = None
         # Preserve fork_sessions and pending_backflow
-        _write_record(root, owner_id, rec)
+        _write_record(root, owner_id, rec, slot=norm_slot)
         return dict(rec)
 
 
-def list_forks(root: Path, *, owner_id: str | None = None) -> dict:
+def list_forks(root: Path, *, owner_id: str | None = None, slot: str | None = None) -> dict:
     if owner_id is not None:
         owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot) if slot is not None else None
     pdir = partners_dir(root)
     all_primaries: set[str] = set()
     all_forks: set[str] = set()
-    owner_forks: set[str] = set()
+    filtered_forks: set[str] = set()
 
     if pdir.is_dir():
         for fp in sorted(pdir.glob("*.json")):
@@ -608,13 +743,17 @@ def list_forks(root: Path, *, owner_id: str | None = None) -> dict:
                 all_primaries.add(prim)
             forks = [s for s in (_valid_sid_or_none(x) for x in (rec.get("fork_sessions") or [])) if s]
             all_forks.update(forks)
-            if owner_id is not None and rec.get("owner_id") == owner_id:
-                owner_forks.update(forks)
+            rec_slot = str(rec.get("slot") or DEFAULT_SLOT)
+            owner_ok = owner_id is None or rec.get("owner_id") == owner_id
+            slot_ok = norm_slot is None or rec_slot == norm_slot
+            if owner_ok and slot_ok:
+                filtered_forks.update(forks)
 
-    selected = owner_forks if owner_id is not None else all_forks
+    selected = filtered_forks if (owner_id is not None or norm_slot is not None) else all_forks
     disposable = sorted(selected - all_primaries)
     return {
         "owner_id": owner_id,
+        "slot": norm_slot,
         "forks": disposable,
         "fork_count": len(disposable),
         "primary_count": len(all_primaries),

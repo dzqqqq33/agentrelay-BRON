@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from . import checkpoint, runtime
+from . import checkpoint, providers, runtime
 from .store import latest_delivery_event, load, pending_steering
 
 _STREAM_CACHE: dict[str, dict] = {}
@@ -160,7 +160,7 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
     empty = dict(
         exists=False, total_events=0, turns=0,
         usage=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0),
-        commands=[], touched_files=[], errors=[], recent=[], mtime=None, bytes_read=0,
+        commands=[], touched_files=[], errors=[], recent=[], subagent_calls=[], mtime=None, bytes_read=0,
     )
     if not p.exists():
         _STREAM_CACHE.pop(key, None)
@@ -274,6 +274,7 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
     recent = recent[-200:]
     commands = commands[-100:]
     errors = errors[-10:]
+    subagent_calls = providers.inspect_subagent_delegations(p)
     state_res.update(
         exists=True,
         mtime=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
@@ -281,6 +282,7 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
         errors=errors,
         commands=commands[-tail_n:],
         recent=recent[-tail_n:],
+        subagent_calls=subagent_calls,
         bytes_read=bytes_read,
     )
     if use_cache:
@@ -650,6 +652,16 @@ def format_status(info: dict) -> str:
     if stream and stream.get("exists"):
         u = stream["usage"]
         lines.append(f"Stream:   events={stream['total_events']} turns={stream['turns']} tokens(in={u['input_tokens']}, out={u['output_tokens']})")
+        sub_calls = stream.get("subagent_calls") or []
+        if sub_calls:
+            parts = []
+            for sc in sub_calls[:5]:
+                m = sc.get("model") or "-"
+                e = sc.get("reasoning_effort") or "-"
+                st_tag = sc.get("status") or "-"
+                parts.append(f"{m}/{e}[{st_tag}]")
+            more = f" (+{len(sub_calls) - 5})" if len(sub_calls) > 5 else ""
+            lines.append(f"Subagents: {len(sub_calls)} call(s) ({', '.join(parts)}{more})")
         for ev in stream["recent"]:
             lines.append(f"  [{ev['idx']:>3}] {ev['kind']:<6} {ev['summary']}")
     return "\n".join(lines)

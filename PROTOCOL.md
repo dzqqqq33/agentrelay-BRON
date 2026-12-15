@@ -74,8 +74,10 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
 
 `relay partner` provides a provider-agnostic, file-backed 1:1 binding registry linking an `owner_id` (e.g., a host chat/conversation or workspace thread) to one long-lived primary worker session, while preventing concurrent overwrites and isolating debates or side-tracks into forks.
 
-- **Safe storage & locking**:
-  - Records live under `<partner_root>/partners/<safe_owner_id>.json` (`<sanitized_prefix>_<sha256[:12]>` to prevent path traversal and punctuation collisions), serialized with per-owner `flock` and atomic writes.
+- **Safe storage, multi-slot & locking**:
+  - Default-slot records live under `<partner_root>/partners/<safe_owner_id>.json` (`<sanitized_prefix>_<sha256[:12]>` to prevent path traversal and punctuation collisions); named slots (`--slot <slot>`) live under `<safe_owner_id>__<safe_slot_id>.json`. Every record is serialized with per-slot `flock` and atomic writes.
+  - `prepare-handoff --all-slots` propagates lazy handoffs across all persisted slots for an owner.
+  - `list-forks` scans all default and slotted records globally to enforce `selected_forks - all_primaries`.
   - Root resolves from `--root`, `RELAY_PARTNER_ROOT`, `RELAY_HOME`, or the parent of `RELAY_ROOT` (default `~/.agent-relay`).
 - **Live busy detection & anti-interleaving**:
   - Every `show` and `resolve` refreshes liveness before deciding:
@@ -106,3 +108,20 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
 - Model API secrets are injected ONLY into the target provider subprocess environment and never persisted in `state.json`, `argv`, or logs.
 - Verification commands run in a sanitized environment with all `*_API_KEY` / `*_TOKEN` / `*_SECRET` variables stripped.
 - `relay serve` binds strictly to `127.0.0.1`, enforces `Host` + same-origin `Origin` + one-time bootstrap token exchange, and returns `409 Conflict` on stale gate/SHA writes.
+
+## 8. Modular Panel, Benchmark Weighting & Pipeline Invariants
+
+- **Unified reasoning effort & stream error resilience**:
+  - `translate_effort(provider, effort)` maps `low|medium|high|xhigh|max` cleanly (`codex`: `-c model_reasoning_effort=...` with `max -> xhigh`; Anthropic-compatible CLIs: `--effort ...` with `xhigh -> max`; `gemini`: recorded `effort_ignored=true`; `generic`: `RELAY_EFFORT`).
+  - `inspect_stream` separates fatal errors (`turn.failed`, Claude `result.is_error == true`) from transient transport errors (e.g., Codex `Reconnecting... 3/5`): transient `error` events followed by `turn.completed` are recorded in `warnings` with `is_error = false`.
+- **Capability weighting & dynamic Lead (`relay weights`)**:
+  - Supports 6 focus categories (`overall`, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`) and comma combinations.
+  - Scores are mapped via temperature Softmax projected onto the bounded simplex `[min_weight, max_weight]` (default `[0.15, 0.80]`, exact `sum == 1.0`). Unranked models are reported explicitly as `unranked` with a conservative fallback score; the highest-scoring analyst is dynamically elected `authority="lead"`.
+- **Tiered evidence-weighted arbitration & SHA-256 spec locking (`relay panel`)**:
+  - Blind R1 isolates CLI analysts in read-only forks (`mode="panel_r1"`) and validates strict JSON schemas.
+  - Pure subjective disagreement adopts the highest-weight camp / dynamic Lead immediately while preserving minority dissent and risks.
+  - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` and non-empty `ref`) from a dissenting camp triggers at most `max_challenge_rounds` (default `1`) targeted R2 verification; unresolved deadlocks escalate to `user`.
+  - `lock-spec` embeds a canonical SHA-256 `spec_digest` into both `spec.json` and `spec.md`; `pipeline` verifies the digest before execution and review.
+- **Dual execution modes & automated read-only CLI review (`relay pipeline`)**:
+  - `separate_session`: executes in an isolated worktree & partner slot, then runs a read-only CLI Reviewer (`ACCEPT` / `REVISE` / `ESCALATE`) that cannot bypass queued user steering or unsatisfied mandatory verification gates.
+  - `in_session_subagent`: reuses the bound lead session via `--worker-session`, delegates implementation to a native in-session subagent, reviews in-place, and records `subagent_audit` from `events.jsonl` plus bounded 40-line read-only Codex child rollout backfill (`model`, `reasoning_effort`, `agent_path`).

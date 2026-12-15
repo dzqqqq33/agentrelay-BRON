@@ -17,7 +17,8 @@ Choose the collaboration mode before launching a worker:
 
 | Task Type | Default Mode | Action |
 | --- | --- | --- |
-| Collaborative analysis, joint debugging, build-and-review loops, automated verification | **`agent-relay` (direct default)** | Create a dedicated board with `relay init` (use `--partner <owner_id>` when maintaining a 1:1 long-lived partner). |
+| Collaborative analysis, joint debugging, build-and-review loops, automated verification | **`agent-relay` (direct default)** | Create a dedicated board with `relay init` (use `--partner <owner_id>` when maintaining a 1:1 long-lived partner, or `--partner-slot <slot>` for per-role slots). |
+| Multi-agent blind design + decoupled execution & independent review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Ask one brief pre-task focus question (`overall` default, or `coding` / `reasoning` / `long_context` / `writing` / `multimodal`), run N≥2 blind R1 with tiered evidence-weighted arbitration, lock SHA-256 `spec.md`, then execute (`separate_session` or `in_session_subagent`) and run read-only CLI review. |
 | Structured cross-model debate (logic, architecture, or experimental validity) | **R1 Double-Blind → `agent-relay`** | Follow [skills/cross-model-debate/SKILL.md](../cross-model-debate/SKILL.md): isolate Peer R1 via `relay partner resolve <owner_id> --mode debate`, then move substantive conflicts onto an `agent-relay` board seeded with `--worker-session <r1_peer_sid>`, and finish with `--backflow`. |
 | Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Run the provider CLI directly, **still sharing `relay partner resolve / record-launch / record-finish`** so concurrent runs never corrupt the primary partner session. |
 | Homogeneous same-platform parallel subtasks | **Host-native subagents** | Use the host's native subagents; inside an active relay run, use `relay helper` when cross-vendor or worktree-isolated depth-1 delegation is needed. |
@@ -154,3 +155,29 @@ printf '%s\n' 'LGTM on locked SHA; edge cases covered.' | \
   - `relay ls` (cross-worktree overlap warnings), `relay status "$RUN"`, `relay tail "$RUN" -f`, `relay serve "$RUN"`.
   - Soft-steer mid-run: `relay steer "$RUN" "<guidance>"` (`--resume` when paused at `user`).
   - Hard-cancel local worker + helper trees: `relay cancel "$RUN" --action PAUSE|STOP` (uses Linux `systemd-run --user --scope` when available, or best-effort `killpg` elsewhere; remote cluster/cloud jobs must be cancelled separately).
+
+---
+
+## 5. Modular Roles, Benchmark Weighting & Panel-to-Pipeline Execution
+
+For complex tasks requiring N≥2 blind design analysts, dynamic benchmark weighting, and decoupled execution + read-only review, use `relay roles`, `relay weights`, `relay panel`, and `relay pipeline` (see [configs/roles.example.toml](../../configs/roles.example.toml) and [configs/benchmarks.example.toml](../../configs/benchmarks.example.toml)):
+
+1. **One-round pre-task capability focus check (`relay weights`)**:
+   - Before initializing a multi-agent panel, ask the user (or default to `overall` with zero clicks) which capability focus best fits the task: `overall` (default), `coding`, `reasoning`, `long_context`, `writing`, `multimodal`, or a comma combination such as `writing,long_context`.
+   - `relay weights recommend --profile roles.toml --focus <focus>` computes temperature Softmax weights bounded to `[0.15, 0.80]` (`sum == 1.0`), honestly labels any missing model `unranked` with a conservative fallback, dynamically assigns `authority="lead"` to the top scorer (and `co_analyst` to the rest), and prints ready-to-paste `--override` flags.
+   - Refresh benchmark scores anytime via `relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.toml`.
+2. **Declarative role hot-swap (`relay roles show`)**:
+   - Override any role field at runtime without editing TOML:
+     `--override <role_id>=<provider>:<model>:<effort>:<weight>` or dot attributes (`.dispatch_mode`, `.delegate_model`, `.delegate_effort`, `.delegate_fork_context`, `.partner_slot`, `.authority`, `.sandbox`, `.timeout_sec`).
+   - Pass `--worker-effort <low|medium|high|xhigh|max>` on `relay init` (automatically translated per provider: Codex `-c model_reasoning_effort=...`, Claude/DeepSeek/GLM/Kimi `--effort ...`, Gemini recorded `effort_ignored=true`, Generic `RELAY_EFFORT`).
+3. **Blind R1 + tiered evidence-weighted arbitration (`relay panel`)**:
+   - `relay panel init --brief ... --repo ... --profile roles.toml --focus <focus>` records the weight recommendation in `panel.json`.
+   - Collect blind stances (`relay panel submit-r1` for `host`/`manual`, `relay panel run-r1` for CLI analysts in isolated `--slot` forks).
+   - `relay panel arbitrate <panel_id>`:
+     - **Pure subjective disagreement** → highest-weight camp / dynamic Lead wins immediately (`weighted_lead_wins`), preserving minority dissent and risks as a watchlist.
+     - **Minority provides verified hard evidence** (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` + concrete `ref`) → triggers 1 targeted Round-2 verification (`relay panel challenge-r2 <panel_id>`). Lead may `concede`, `partial_merge`, or `refute_with_evidence` (deadlocks escalate to `relay panel resolve-escalation`).
+   - `relay panel lock-spec <panel_id>` writes immutable `spec.json` + `spec.md` with SHA-256 `spec_digest` and backflows summaries to analyst slots.
+4. **Dual execution modes & automated read-only CLI Reviewer (`relay pipeline`)**:
+   - **`separate_session` (default)**: runs the Executor in its own partner slot and Git worktree (`relay pipeline execute <panel_id>`), followed by an independent read-only CLI Reviewer (`relay pipeline review <panel_id> --auto-approve-verify --auto-land`) with bounded `REVISE` loops, strict pending-steering & verification gate guards, SHA-locked `ACCEPT --sha`, and `relay land --clean`.
+   - **`in_session_subagent`**: hot-swap with `--override execution.worker.dispatch_mode=in_session_subagent --override execution.worker.delegate_model=<model> --override execution.worker.delegate_effort=<effort> --override execution.worker.partner_slot=analysis.lead`. Reuses the bound lead session via `--worker-session`, instructs native subagent delegation with in-place review, and audits `events.jsonl` + Codex child rollout metadata (`relay pipeline audit-delegation <panel_id>`).
+   - Use `relay pipeline attach <panel_id>` to reattach after a timeout without recreating the run, and `relay partner ... --slot <slot>` (or `prepare-handoff --all-slots`) to manage per-role partner slots.
