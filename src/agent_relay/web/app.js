@@ -332,7 +332,8 @@
     // Soft-steering card
     $('steer-card').classList.toggle('hidden', closed);
     const steering = r.steering || [];
-    $('steer-count').textContent = `${r.pending_steering_count || 0} queued / ${steering.length} total`;
+    const unresolved = new Set(r.unresolved_steering_ids || []);
+    $('steer-count').textContent = `${r.pending_steering_count || 0} queued / ${r.unresolved_steering_count || 0} unresolved / ${steering.length} total`;
     $('btn-steer-send').disabled = !state.writable;
     $('btn-steer-resume').disabled = !state.writable;
     $('btn-steer-resume').classList.toggle('hidden', r.next !== 'user');
@@ -340,8 +341,9 @@
       const clearBtn = (s.status === 'queued' || s.status === 'pending') && state.writable
         ? `<button class="btn btn-ghost small" data-clear="${esc(s.id)}" type="button">Cancel</button>`
         : '';
-      return `<div class="steer-item ${esc(s.status)}">
-        <div><span class="steer-tag ${esc(s.status)}">${esc(s.id)} ${esc(s.status)}</span>${esc(s.body)}</div>
+      const label = s.status === 'queued' ? 'queued' : unresolved.has(s.id) ? 'unresolved' : s.disposition || s.status;
+      return `<div class="steer-item ${esc(label)}">
+        <div><span class="steer-tag ${esc(label)}">${esc(s.id)} ${esc(label)}</span>${esc(s.body)}</div>
         ${clearBtn}
       </div>`;
     }).join('');

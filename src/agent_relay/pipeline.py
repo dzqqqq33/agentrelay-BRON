@@ -407,7 +407,8 @@ class AgentRelayBackend(ExecutionBackend):
             cmd.extend(["--commit-msg", commit_msg])
         if clean:
             cmd.append("--clean")
-        out = self._call(cmd, timeout=180)
+        cfg = store.load(run_path).get("verify_config") or {}
+        out = self._call(cmd, timeout=180 + int(cfg.get("timeout_sec") or 300))
         return json.loads(out)
 
     def cancel(self, run_path: Path, *, action: str = "PAUSE", reason: str = "Cancelled") -> dict:
@@ -456,7 +457,7 @@ def _format_partner_context(decision: dict | None) -> str:
                 lines.append(f"- Summary: {handoff['summary']}")
         for bf in backflows:
             if isinstance(bf, dict):
-                lines.append(f"- Backflow [{bf.get('time') or ''}]: {bf.get('summary') or ''}")
+                lines.append(f"- Backflow {bf.get('id', '')} [{bf.get('time') or ''}]: {bf.get('summary') or ''}")
     return "\n".join(lines)
 
 
@@ -795,8 +796,9 @@ def execute_panel(
         fork_session=fork_session,
     )
 
+    batch = None
     if owner_id:
-        partner.record_launch(
+        launch = partner.record_launch(
             state_root,
             owner_id,
             kind=partner_kind,
@@ -805,8 +807,10 @@ def execute_panel(
             relay_run=str(run_path) if partner_kind == "main" else None,
             consume_handoff=consume_handoff,
             consume_backflow=consume_backflow,
+            backflow_ids=[n["id"] for n in partner_decision["pending_backflow"]] if consume_backflow else [],
             slot=executor.partner_slot,
         )
+        batch = launch.get("backflow_batch")
 
     pdir = panel.panel_dir(state_root, panel_id)
     with store.locked(pdir):
@@ -827,6 +831,7 @@ def execute_panel(
             "partner_slot": executor.partner_slot,
             "partner_kind": partner_kind,
             "partner_action": partner_action,
+            "backflow_batch": batch,
             "bound_session_id_before": bound_session_id_before,
             "requested_worker_session": worker_session,
             "timeout_sec": eff_timeout,
@@ -835,6 +840,9 @@ def execute_panel(
         panel.save_panel(state_root, panel_id, st)
 
     detail = exec_backend.run_until_gate(run_path, timeout=eff_timeout, extra_env=executor.env)
+    if batch:
+        partner.sync_backflow(state_root, owner_id, slot=executor.partner_slot, batch_id=batch,
+                              run=str(run_path), attempt=detail.get("latest_attempt") or {})
     return _finalize_execution_gate(
         state_root,
         panel_id,
@@ -964,10 +972,11 @@ def _build_review_prompt(
         f"- Run: `{detail.get('run')}`",
         f"- Revision: `#{detail.get('revision')}` | Feedback used: `{detail.get('used')}/{detail.get('limit')}`",
         f"- Checkpoint SHA: `{locked_sha}`",
-        f"- Pending steering notes: `{detail.get('pending_steering_count', 0)}`",
+        f"- Unresolved steering notes: `{detail.get('unresolved_steering_count', 0)}`",
+        f"- Queued steering notes: `{detail.get('pending_steering_count', 0)}`",
     ]
-    if detail.get("pending_steering_count", 0) > 0:
-        lines.append("- WARNING: Pending user steering notes exist; do NOT ACCEPT before they are addressed.")
+    if detail.get("unresolved_steering_count") or detail.get("pending_steering_count"):
+        lines.append("- WARNING: Unresolved user steering blocks ACCEPT.")
     if vrec:
         lines.extend([
             "",
@@ -1104,6 +1113,7 @@ def review_panel(
                 "changes_patch": (diff_info.get("changes_patch") or {}).get("path"),
                 "verification": vrec,
                 "pending_steering_count": detail.get("pending_steering_count", 0),
+                "unresolved_steering_count": detail.get("unresolved_steering_count", 0),
                 "reviewer_provider": reviewer.provider,
                 "dispatch_mode": executor.dispatch_mode,
                 "subagent_audit": exec_meta.get("subagent_audit"),
@@ -1180,11 +1190,11 @@ def review_panel(
         guard_note = None
 
         if effective_verdict == "ACCEPT":
-            if detail.get("pending_steering_count", 0) > 0:
+            if detail.get("unresolved_steering_count") or detail.get("pending_steering_count"):
                 effective_verdict = "ESCALATE"
                 guard_note = (
-                    f"Blocked ACCEPT because {detail['pending_steering_count']} queued user steering note(s) "
-                    "have not been incorporated."
+                    f"Blocked ACCEPT due to user steering ({detail.get('pending_steering_count', 0)} queued, "
+                    f"{detail.get('unresolved_steering_count', 0)} unresolved)."
                 )
             elif vcfg.get("policy") in ("ask", "auto") and locked_sha:
                 vst = vrec.get("status") if vrec else "missing"

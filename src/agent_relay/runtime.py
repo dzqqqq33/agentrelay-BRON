@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import shlex
 import shutil
 import signal
 import subprocess
@@ -14,7 +13,7 @@ from threading import Thread
 import time
 from uuid import uuid4
 
-from . import checkpoint, config, providers
+from . import checkpoint, config, providers, verification
 from .store import (
     ConflictError,
     atomic_write,
@@ -26,12 +25,13 @@ from .store import (
     latest_delivery_event,
     load,
     locked,
+    inject_steering,
     pending_steering,
+    unresolved_steering,
     timestamp,
 )
 
 POLL_INTERVAL = 0.25
-VERIFY_LOG_LIMIT = 256 * 1024
 _SCOPE_SUPPORT_CACHE: bool | None = None
 
 
@@ -256,7 +256,7 @@ def _build_worker_prompt(
                         ts = bf.get("time") or ""
                         bsid = bf.get("session_id") or ""
                         summ = bf.get("summary") or ""
-                        tag = f"[{ts} {bsid}]".strip() if (ts or bsid) else ""
+                        tag = f"{bf.get('id', '')} [{ts} {bsid}]".strip()
                         lines.append(f"- {tag} {summ}".strip())
                     else:
                         lines.append(f"- {bf}")
@@ -264,9 +264,14 @@ def _build_worker_prompt(
         lines.extend(["", "## Current Board Context (Stateless Handoff)", board(state)[:8000]])
     if pending_steer:
         lines.append("")
-        lines.append("## User Steering Notes (Queued Mid-Run — MUST Incorporate)")
+        lines.append("## User Steering Notes (unresolved)")
+        lines.append(
+            'On READY_FOR_REVIEW repeat --steer-disposition for each note, e.g. '
+            """--steer-disposition '{"id":"st-1","disposition":"adopted","evidence":"file or test"}'. """
+            'Use "rejected" or "deferred" with "reason" for reviewer/user confirmation.'
+        )
         for item in pending_steer:
-            lines.append(f"- [{item['id']} {item['time']}] {item['body']}")
+            lines.append(f"- [{item['id']} {item.get('time', '')}] {item['body']}")
     return "\n".join(lines) + "\n"
 
 
@@ -365,7 +370,7 @@ def launch_attempt(run: Path, aid: str) -> None:
             run,
             state,
             a["gate_seq"],
-            pending,
+            unresolved_steering(state) if role == "worker" else [],
             stateless=not (resume_sid or fork_sid),
             first_turn=first_turn,
         )
@@ -432,16 +437,7 @@ def launch_attempt(run: Path, aid: str) -> None:
             started_at=timestamp(),
         )
         if pending:
-            now = timestamp()
-            ids = []
-            for item in pending:
-                item["status"] = "injected"
-                item["delivered_in_attempt"] = aid
-                item["delivered_at"] = now
-                item["delivered_gate_seq"] = a["gate_seq"]
-                ids.append(item["id"])
-            a["delivered_steering"] = ids
-            audit(state, "steer_injected", attempt_id=aid, ids=ids)
+            a["delivered_steering"] = inject_steering(state, pending, aid, a["gate_seq"])
         audit(state, "started", attempt_id=aid, provider=prov_name)
         commit(run, state)
 
@@ -785,46 +781,13 @@ def run_verification(run: Path, verify_id: str) -> dict:
     summary_err = None
     try:
         checkpoint.git(repo, "worktree", "add", "--detach", str(temp_wt), sha)
-        argv = shlex.split(cmd)
-        sanitized_env = config.sanitize_env_for_verify()
-        try:
-            proc = subprocess.Popen(
-                argv, cwd=str(temp_wt), env=sanitized_env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            try:
-                out_bytes, _ = proc.communicate(timeout=timeout_sec)
-                exit_code = proc.returncode
-                if exit_code == 0:
-                    outcome = "pass"
-                elif exit_code in (126, 127):
-                    outcome = "env_error"
-                else:
-                    outcome = "test_failed"
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                    time.sleep(0.5)
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                out_bytes, _ = proc.communicate()
-                outcome = "timeout"
-                exit_code = -1
-            truncated = len(out_bytes) > VERIFY_LOG_LIMIT
-            clipped = out_bytes[:VERIFY_LOG_LIMIT]
-            if truncated:
-                clipped += b"\n[... output truncated at 256 KiB ...]\n"
-            log_path.write_bytes(clipped)
-        except FileNotFoundError as exc:
-            outcome = "env_error"
-            summary_err = str(exc)
-            log_path.write_text(f"Command not found: {exc}\n", encoding="utf-8")
+        result = verification.execute(temp_wt, cmd, timeout_sec, log_path)
+        outcome, exit_code = result["outcome"], result["exit_code"]
+        summary_err = result.get("error")
     except Exception as exc:
         outcome = "env_error"
-        summary_err = str(exc)
-        log_path.write_text(f"Verification setup error: {exc}\n", encoding="utf-8")
+        summary_err = f"Verification setup error ({type(exc).__name__})"
+        log_path.write_text(summary_err + "\n", encoding="utf-8")
     finally:
         try:
             checkpoint.git(repo, "worktree", "remove", "--force", str(temp_wt))
@@ -1076,12 +1039,26 @@ def step(run: Path, deadline: float | None = None) -> bool:
 
     if action == "launch":
         launcher_env = providers.ensure_pythonpath(dict(os.environ))
-        with (Path(a["attempt_dir"]) / "launcher.log").open("a") as log:
-            p = subprocess.Popen(
-                [sys.executable, "-m", "agent_relay.runtime", "attempt", str(run), a["attempt_id"]],
-                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                env=launcher_env,
-            )
+        try:
+            with (Path(a["attempt_dir"]) / "launcher.log").open("a") as log:
+                p = subprocess.Popen(
+                    [sys.executable, "-m", "agent_relay.runtime", "attempt", str(run), a["attempt_id"]],
+                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                    env=launcher_env,
+                )
+        except OSError:
+            # A failed launcher spawn has no receipt. Mark it explicitly so the
+            # partner slot can recover its batch without guessing about delivery.
+            with locked(run):
+                state = load(run)
+                attempt = next(x for x in state["attempts"] if x["attempt_id"] == a["attempt_id"])
+                if attempt["status"] == "claimed":
+                    attempt.update(status="failed_to_start", delivery="failed", resumable=False)
+                    audit(state, "failed_to_start", attempt_id=a["attempt_id"])
+                    if gate(state) == attempt["gate_seq"] and state["next"] == "worker":
+                        escalate(state, "Failed to start attempt launcher", Path(a["attempt_dir"]))
+                    commit(run, state)
+            raise
         Thread(target=p.wait, daemon=True).start()
         while p.returncode is None:
             with locked(run):
@@ -1092,9 +1069,10 @@ def step(run: Path, deadline: float | None = None) -> bool:
     else:
         timeout = remaining(deadline, 20)
         pending_n = len(pending_steering(s))
+        unresolved_n = len(unresolved_steering(s))
         steer_hint = (
-            f" Note: {pending_n} queued user steering note(s) in state.json — send REVISE rather than ACCEPT if unaddressed."
-            if pending_n else ""
+            f" Steering: {pending_n} queued, {unresolved_n} unresolved. Inspect state.json before ACCEPT."
+            if unresolved_n else ""
         )
         try:
             providers.notify_reviewer(

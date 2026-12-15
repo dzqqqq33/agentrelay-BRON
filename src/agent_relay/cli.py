@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("--kill", action="store_true")
     p_post.add_argument("--grace", type=float, default=5.0)
     p_post.add_argument("--sha", dest="expected_sha", help="optional expected checkpoint SHA")
+    p_post.add_argument(
+        "--steer-disposition", type=json.loads, action="append", metavar="JSON",
+        help="repeat per injected id: READY_FOR_REVIEW adopted with evidence or rejected/deferred "
+             "with reason, ACCEPT confirmed/waived with reason (keys: id, disposition, evidence or reason)",
+    )
     p_post.add_argument("kind", choices=store.ACTIONS)
 
     p_wait = sub.add_parser("wait", help="block until board advances past --after")
@@ -145,11 +150,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_land = sub.add_parser("land", help="apply ONLY the accepted checkpoint SHA onto target branch")
     p_land.add_argument("run", type=Path)
-    p_land.add_argument("--commit-msg")
+    p_land.add_argument("--commit-msg", help="create a commit (verified candidate commits bypass Git hooks)")
     p_land.add_argument("--sync-cmd")
     p_land.add_argument("--clean", action="store_true")
     p_land.add_argument("--dry-run", action="store_true")
     p_land.add_argument("--retry-sync", action="store_true")
+    gate = p_land.add_mutually_exclusive_group()
+    gate.add_argument("--verify-cmd", help="authorize this verification command on a moved target")
+    gate.add_argument("--approve-reverify", action="store_true", help="authorize configured ask command on a moved target")
+    gate.add_argument("--skip-reverify", action="store_true", help="record a manual candidate verification waiver")
+    p_land.add_argument("--skip-reverify-reason", help="explanation for --skip-reverify")
 
     p_ws = sub.add_parser("workspace", help="manage workspace lifecycle").add_subparsers(dest="operation", required=True)
     p_wsm = p_ws.add_parser("mark")
@@ -246,6 +256,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_plaunch.add_argument("--status-file")
     p_plaunch.add_argument("--consume-handoff", action="store_true")
     p_plaunch.add_argument("--consume-backflow", action="store_true")
+    p_plaunch.add_argument("--backflow-id", action="append", help="claim only these IDs (repeatable)")
+    p_plaunch.add_argument("--attempt", help="external attempt ID for this delivery")
+
+    backflow = psub.add_parser("backflow", help="track and recover individual partner summaries")
+    actions = backflow.add_subparsers(dest="bf_action", required=True)
+    for action in ("list", "resolve", "requeue"):
+        cmd = actions.add_parser(action, parents=[p_partner_root])
+        cmd.add_argument("owner_id")
+        cmd.add_argument("--slot", default=partner.DEFAULT_SLOT)
+        if action == "list":
+            continue
+        cmd.add_argument("note_id")
+        cmd.add_argument("--batch", required=True, help="current batch_id from backflow list")
+        cmd.add_argument("--actor", required=True)
+        cmd.add_argument("--reason", required=action == "requeue")
+        if action == "resolve":
+            cmd.add_argument("disposition", choices=partner.DISPOSITIONS)
+            cmd.add_argument("--evidence", help="required for adoption")
+            cmd.add_argument("--resolved-run")
+            cmd.add_argument("--resolved-sha")
+        else:
+            cmd.add_argument("--delivered-run")
+            cmd.add_argument("--attempt")
 
     p_pfin = psub.add_parser("record-finish", parents=[p_partner_root], help="record completion of a main or fork session")
     p_pfin.add_argument("owner_id")
@@ -635,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
                     relay_run=str(run.resolve()) if partner_kind == "main" else None,
                     consume_handoff=consume_handoff,
                     consume_backflow=consume_backflow,
+                    backflow_ids=[n["id"] for n in partner_meta["backflow_notes"]],
                     slot=args.partner_slot or partner.DEFAULT_SLOT,
                 )
             print(run)
@@ -679,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
                 kill=args.kill,
                 grace=args.grace,
                 expected_sha=args.expected_sha,
+                steer_dispositions=args.steer_disposition,
             )
             print(json.dumps(res, ensure_ascii=False))
             return 0
@@ -713,16 +748,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "land":
-            with store.locked(args.run):
-                st = store.load(args.run)
-                res = checkpoint.land(
-                    args.run, st,
-                    commit_msg=args.commit_msg,
-                    sync_cmd=args.sync_cmd,
-                    do_clean=args.clean,
-                    dry_run=args.dry_run,
-                    retry_sync=args.retry_sync,
-                )
+            res = checkpoint.land(
+                args.run, commit_msg=args.commit_msg, sync_cmd=args.sync_cmd,
+                do_clean=args.clean, dry_run=args.dry_run, retry_sync=args.retry_sync,
+                verify_cmd=args.verify_cmd, approve_reverify=args.approve_reverify,
+                skip_reverify=args.skip_reverify, skip_reverify_reason=args.skip_reverify_reason,
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -853,6 +884,21 @@ def main(argv: list[str] | None = None) -> int:
                     if args.all_slots
                     else partner.show_partner(p_root, args.owner_id, slot=args.slot)
                 )
+            elif args.pop == "backflow":
+                if args.bf_action == "list":
+                    rec = partner.show_partner(p_root, args.owner_id, slot=args.slot)
+                    res = rec["pending_backflow"] + rec["delivered_backflow"]
+                elif args.bf_action == "resolve":
+                    res = partner.resolve_backflow(
+                        p_root, args.owner_id, args.note_id, slot=args.slot, batch_id=args.batch,
+                        actor=args.actor, reason=args.reason, disposition=args.disposition,
+                        evidence=args.evidence, resolved_run=args.resolved_run, resolved_sha=args.resolved_sha,
+                    )
+                else:
+                    res = partner.requeue_backflow(
+                        p_root, args.owner_id, args.note_id, slot=args.slot, batch_id=args.batch,
+                        actor=args.actor, reason=args.reason, delivered_run=args.delivered_run, attempt=args.attempt,
+                    )
             elif args.pop == "record-launch":
                 res = partner.record_launch(
                     p_root,
@@ -865,7 +911,8 @@ def main(argv: list[str] | None = None) -> int:
                     pid=args.pid,
                     status_file=args.status_file,
                     consume_handoff=args.consume_handoff,
-                    consume_backflow=args.consume_backflow,
+                    consume_backflow=args.consume_backflow or bool(args.backflow_id),
+                    backflow_ids=args.backflow_id, attempt=args.attempt,
                     slot=args.slot,
                 )
             elif args.pop == "record-finish":

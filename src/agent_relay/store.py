@@ -60,12 +60,129 @@ def atomic_write(path: Path, content: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _normalize_steering_status(status: str) -> str:
-    if status == "pending":
+def _normalize_steering_status(status: str | None) -> str:
+    if not status or status == "pending":
         return "queued"
     if status == "delivered":
         return "injected"
     return status
+
+
+def _steering_number(notes: list[dict]) -> int:
+    ids = (str(item.get("id")) for item in notes)
+    return max((int(sid[3:]) for sid in ids if sid.startswith("st-") and sid[3:].isdecimal()), default=0)
+
+
+def _normalize_steering(state: dict) -> None:
+    notes = state.get("steering", [])
+    number = _steering_number(notes)
+    for item in notes:
+        if not item.get("id"):
+            number += 1
+            item["id"] = f"st-{number}"
+        item["status"] = _normalize_steering_status(item.get("status"))
+
+
+def inject_steering(state: dict, notes: list[dict], attempt_id: str, gate_seq: int) -> list[str]:
+    """Record prompt delivery under the caller's board lock."""
+    ids = []
+    now = timestamp()
+    for item in notes:
+        if item["status"] != "queued":
+            raise ConflictError("Only queued steering can be injected")
+        item.update(status="injected", delivered_in_attempt=attempt_id, delivered_at=now,
+                    delivered_gate_seq=gate_seq)
+        ids.append(item["id"])
+    audit(state, "steer_injected", attempt_id=attempt_id, ids=ids)
+    return ids
+
+
+def _bound_to(record: dict, delivery: dict) -> bool:
+    return (record.get("delivery_seq") == delivery["seq"]
+            and record.get("checkpoint_sha") == delivery.get("checkpoint_sha"))
+
+
+def _has_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _resolved(item: dict, delivery: dict) -> bool:
+    if item.get("status") not in ("injected", "addressed") or not _bound_to(item, delivery):
+        return False
+    decision = item.get("disposition")
+    actor = item.get("disposed_by")
+    if decision == "adopted":
+        return actor == "worker" and _has_text(item.get("evidence"))
+    if not _has_text(item.get("reason")):
+        return False
+    if decision == "waived":
+        return actor in ("reviewer", "user")
+    confirmation = item.get("confirmation")
+    return (decision in ("rejected", "deferred") and actor == "worker"
+            and isinstance(confirmation, dict) and _bound_to(confirmation, delivery)
+            and confirmation.get("disposed_by") in ("reviewer", "user")
+            and confirmation.get("disposition") == "confirmed"
+            and _has_text(confirmation.get("reason")))
+
+
+def unresolved_steering(state: dict, delivery: dict | None = None) -> list[dict]:
+    """Include queued notes. After a revision, require evidence again for the next delivery."""
+    if state.get("next") == "closed":
+        return []
+    if delivery is None and state.get("events") and state["events"][-1]["kind"] == "READY_FOR_REVIEW":
+        delivery = state["events"][-1]
+    return [item for item in state.get("steering", []) if item.get("status") != "cancelled"
+            and (delivery is None or not _resolved(item, delivery))]
+
+
+def _validate_dispositions(state: dict, actor: str, kind: str, entries: list[dict]) -> list[dict]:
+    if not isinstance(entries, list):
+        raise ValueError("Steering dispositions require a list")
+    if not entries:
+        return []
+    if kind not in ("READY_FOR_REVIEW", "ACCEPT"):
+        raise ValueError("Steering dispositions require READY_FOR_REVIEW or ACCEPT")
+    last = state["events"][-1]
+    notes = {item["id"]: item for item in state.get("steering", [])}
+    allowed = ("adopted", "rejected", "deferred") if actor == "worker" else ("confirmed", "waived")
+    seen = set()
+    records = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not _has_text(entry.get("id")):
+            raise ValueError("Expected a steering JSON object with an id")
+        sid = entry["id"]
+        item = notes.get(sid)
+        if (not item or item["status"] not in ("injected", "addressed")
+                or (item.get("delivered_gate_seq") or 0) > last["seq"]):
+            raise ConflictError(f"Steering {sid} must be injected before disposition")
+        if sid in seen:
+            raise ValueError(f"Duplicate steering disposition for {sid}")
+        seen.add(sid)
+        decision = entry.get("disposition")
+        if decision not in allowed:
+            raise ValueError(f"{actor} steering disposition must be one of {allowed}")
+        field = "evidence" if decision == "adopted" else "reason"
+        if set(entry) != {"id", "disposition", field} or not _has_text(entry.get(field)):
+            raise ValueError(f"Expected only id, disposition and non-empty {field} for {sid}")
+        if decision == "confirmed" and (
+            item.get("disposition") not in ("rejected", "deferred") or not _bound_to(item, last)
+        ):
+            raise ConflictError(f"Only a current rejection or deferral can be confirmed for {sid}")
+        records.append({**entry, field: bounded_text(entry[field]), "disposed_by": actor})
+    return records
+
+
+def _bind_dispositions(state: dict, records: list[dict], delivery: dict) -> None:
+    notes = {item["id"]: item for item in state.get("steering", [])}
+    for record in records:
+        record.update(delivery_seq=delivery["seq"], checkpoint_sha=delivery.get("checkpoint_sha"))
+        item = notes[record["id"]]
+        if record["disposition"] == "confirmed":
+            item["confirmation"] = record
+        else:
+            for field in ("confirmation", "reason", "evidence"):
+                item.pop(field, None)
+            item.update(record)
 
 
 def pending_steering(state: dict) -> list[dict]:
@@ -118,10 +235,11 @@ def board(state: dict) -> str:
     if sess_bits:
         parts.append("Session: " + " · ".join(sess_bits))
     queued = pending_steering(state)
-    if queued:
-        lines = [f"Queued steering ({len(queued)}):"]
-        for s in queued:
-            lines.append(f"- [{s['id']} {s['time']}] {s['body']}")
+    unresolved = unresolved_steering(state)
+    if state.get("steering"):
+        lines = [f"Steering ({len(queued)} queued, {len(unresolved)} unresolved):"]
+        for s in unresolved:
+            lines.append(f"- [{s['id']} {s['status']}] {s['body']}")
         parts.append("\n".join(lines))
     for attempt in state.get("attempts", []):
         if attempt["status"] == "running":
@@ -155,12 +273,15 @@ def board(state: dict) -> str:
 
 
 def commit(run: Path, state: dict) -> None:
+    _normalize_steering(state)
     atomic_write(run / "state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     atomic_write(run / "board.md", board(state))
 
 
 def load(run: Path) -> dict:
-    return json.loads((Path(run) / "state.json").read_text(encoding="utf-8"))
+    state = json.loads((Path(run) / "state.json").read_text(encoding="utf-8"))
+    _normalize_steering(state)
+    return state
 
 
 @contextmanager
@@ -351,6 +472,7 @@ def post_event(
     kill: bool = False,
     grace: float = 5.0,
     expected_sha: str | None = None,
+    steer_dispositions: list[dict] | None = None,
     request_id: str | None = None,
 ) -> dict:
     body = bounded_text(body)
@@ -371,6 +493,9 @@ def post_event(
             cur_sha = last.get("checkpoint_sha") or (state.get("workspace") or {}).get("current")
             if cur_sha != expected_sha:
                 raise ConflictError(f"Checkpoint SHA changed (expected {expected_sha}, got {cur_sha}).")
+        records = []
+        if steer_dispositions is not None:
+            records = _validate_dispositions(state, actor, kind, steer_dispositions)
         if red and kind not in REQUESTS:
             raise ValueError("--red applies to worker requests")
         if actor == "user" and kind in ("PAUSE", "STOP"):
@@ -383,10 +508,6 @@ def post_event(
             if actor == "reviewer":
                 if kind == "ACCEPT" and last["kind"] != "READY_FOR_REVIEW":
                     raise ValueError("Acceptance requires a delivery for review")
-                if kind == "ACCEPT" and pending_steering(state):
-                    raise ConflictError(
-                        "Queued user steering notes exist; send REVISE so worker incorporates them, or clear steering first."
-                    )
                 if kind == "ANSWER" and last["kind"] != "NEED_DECISION":
                     raise ValueError("Use REVISE or ACCEPT for a review")
                 if kind in ("ANSWER", "REVISE"):
@@ -398,6 +519,15 @@ def post_event(
             if actor == "user" and kind == "ACCEPT" and last["kind"] != "READY_FOR_REVIEW":
                 raise ValueError("Use STOP to close without an accepted delivery")
             if kind == "ACCEPT":
+                if records:
+                    _bind_dispositions(state, records, last)
+                unresolved = unresolved_steering(state, last)
+                if unresolved:
+                    ids = ", ".join(item["id"] for item in unresolved)
+                    raise ConflictError(
+                        f"Unresolved steering: {ids}. Send REVISE, clear obsolete queued notes, "
+                        "or use --steer-disposition to confirm or waive delivered notes."
+                    )
                 vcfg = state.get("verify_config") or {}
                 delivery_sha = last.get("checkpoint_sha")
                 if vcfg.get("policy") in ("ask", "auto") and delivery_sha:
@@ -438,12 +568,16 @@ def post_event(
                 ws.update(lifecycle="stopped", updated=timestamp())
 
         entry = event(last["seq"] + 1, actor, kind, body, **extra)
+        if records:
+            if kind == "READY_FOR_REVIEW":
+                _bind_dispositions(state, records, entry)
+            entry["steer_dispositions"] = records
         state["events"].append(entry)
         state.pop("issue", None)
         state["next"] = target
 
-        # Mark previously injected steering notes as addressed when worker delivers/asks next gate
-        if actor == "worker" and kind in REQUESTS:
+        # Legacy receipt marker only. Acceptance checks delivery-bound dispositions.
+        if kind == "READY_FOR_REVIEW":
             for item in state.get("steering", []):
                 if _normalize_steering_status(item.get("status", "")) == "injected":
                     if (item.get("delivered_gate_seq") or 0) <= at:
@@ -631,7 +765,7 @@ def steer_add(
         if resume and expected_revision is not None and last["seq"] != expected_revision:
             raise ConflictError(f"Gate changed before steer+resume (expected #{expected_revision}, actual #{last['seq']}).")
         queue = state.setdefault("steering", [])
-        sid = f"st-{len(queue) + 1}"
+        sid = f"st-{_steering_number(queue) + 1}"
         entry = dict(
             id=sid,
             time=timestamp(),
@@ -681,6 +815,7 @@ def steer_clear(run: Path, target: str, *, request_id: str | None = None) -> dic
             if target == "all" or item.get("id") == target:
                 item["status"] = "cancelled"
                 item["cancelled_at"] = timestamp()
+                item["cancelled_by"] = "user"
                 cleared.append(item["id"])
         if not cleared:
             raise ConflictError(f"No queued steering note matching {target!r}")

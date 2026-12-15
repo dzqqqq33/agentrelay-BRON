@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from . import checkpoint, providers, runtime
-from .store import latest_delivery_event, load, pending_steering
+from .store import latest_delivery_event, load, pending_steering, unresolved_steering
 
 _STREAM_CACHE: dict[str, dict] = {}
 
@@ -399,6 +399,7 @@ def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
         helper_count=len(state.get("helpers", {})),
         running_helpers=sum(1 for h in state.get("helpers", {}).values() if h.get("status") == "running"),
         pending_steering_count=len(pending_steering(state)),
+        unresolved_steering_count=len(unresolved_steering(state)),
         pending_verify_count=pending_verify,
     )
 
@@ -500,7 +501,9 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         latest_checkpoint=active_cp,
         locked_sha=locked_sha,
         steering=state.get("steering", []),
+        unresolved_steering_ids=[item["id"] for item in unresolved_steering(state)],
         pending_steering_count=len(pending_steering(state)),
+        unresolved_steering_count=len(unresolved_steering(state)),
         verify_config=state.get("verify_config", {"policy": "off"}),
         verifications=state.get("verifications", []),
         helper_policy=state.get("helper_policy", {"mode": "off"}),
@@ -629,8 +632,8 @@ def format_status(info: dict) -> str:
         )
     if info.get("issue"):
         lines.append(f"Issue:    {info['issue']}")
-    if info.get("pending_steering_count"):
-        lines.append(f"Steering: {info['pending_steering_count']} queued note(s)")
+    if info.get("unresolved_steering_count"):
+        lines.append(f"Steering: {info['pending_steering_count']} queued, {info['unresolved_steering_count']} unresolved")
     if info.get("verifications"):
         v = info["verifications"][-1]
         lines.append(f"Verify:   {v['verify_id']} policy={v['policy']} status={v['status']} sha={str(v.get('checkpoint_sha') or '')[:8]}")

@@ -13,8 +13,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from uuid import uuid4
 
-from .store import ConflictError, atomic_write, audit, commit, latest_delivery_event, timestamp
+from . import config, verification
+from .store import ConflictError, atomic_write, audit, commit, latest_delivery_event, load, locked, timestamp, verify_digest
 
 LIMIT = 2 * 1024**2
 CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -31,19 +33,24 @@ COVERAGE = "Coverage: registered paths only (non-Git fallback mode; cannot prove
 REMOTE_FS_TYPES = {"nfs", "nfs4", "cifs", "smbfs", "fuse.sshfs"}
 
 
-def git(repo, *args, index=None, data=None) -> bytes:
+def _git_env(index=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if index:
         env["GIT_INDEX_FILE"] = str(index)
     env["GIT_LITERAL_PATHSPECS"] = "1"
-    p = subprocess.run(
-        [
-            "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsync=all",
-            "-c", "user.name=agent-relay", "-c", "user.email=agent-relay@localhost",
-            "-C", str(repo), *args,
-        ],
-        env=env, input=data, capture_output=True,
-    )
+    return env
+
+
+def _git_argv(repo, *args):
+    return [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsync=all",
+        "-c", "user.name=agent-relay", "-c", "user.email=agent-relay@localhost",
+        "-C", str(repo), *args,
+    ]
+
+
+def git(repo, *args, index=None, data=None) -> bytes:
+    p = subprocess.run(_git_argv(repo, *args), env=_git_env(index), input=data, capture_output=True)
     if p.returncode:
         raise ValueError(os.fsdecode(p.stderr).strip() or f"git {args[0]} failed")
     return p.stdout
@@ -381,9 +388,6 @@ def _resolve_accepted_sha(state: dict) -> tuple[str, str | int]:
     ev = latest_delivery_event(state)
     if ev and ev.get("checkpoint_sha"):
         return ev["checkpoint_sha"], ev.get("checkpoint_rev", ev["seq"])
-    if state.get("checkpoints"):
-        cp = state["checkpoints"][-1]
-        return cp["commit"], cp["rev"]
     raise ValueError("No accepted checkpoint SHA found to land")
 
 
@@ -394,17 +398,187 @@ def _run_sync(repo: Path, sync_cmd: str) -> tuple[bool, str]:
     return True, proc.stdout.strip()
 
 
+def _target(repo: Path) -> tuple[str, str]:
+    ref = git(repo, "rev-parse", "--symbolic-full-name", "HEAD").decode().strip()
+    if not ref.startswith("refs/heads/"):
+        raise ConflictError("Target repo is detached; checkout a branch first")
+    return ref.removeprefix("refs/heads/"), git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+def _check_target(repo: Path, branch: str, head: str) -> None:
+    if git(repo, "status", "--porcelain", "-uall"):
+        raise ConflictError("Target repo has uncommitted changes; inspect the index and worktree")
+    if _target(repo) != (branch, head):
+        raise ConflictError("Target branch or HEAD changed; retry land to reverify")
+
+
+def _check_tree(repo: Path, expected: str) -> None:
+    if git(repo, "write-tree").decode().strip() != expected or git(repo, "diff-files", "--name-only"):
+        raise ConflictError("Index or tracked files differ from the candidate tree")
+
+
+def _check_commit(repo: Path, sha: str, parent: str, tree_sha: str) -> None:
+    if git(repo, "show", "-s", "--format=%P %T", sha).decode().split() != [parent, tree_sha]:
+        raise ConflictError("Landed commit parent or tree differs from verified candidate")
+
+
+def _candidate_commit(repo: Path, parent: str, tree_sha: str, message: str) -> str:
+    # Use the operator's identity, not checkpoint.git's synthetic author.
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", tree_sha, "-p", parent, "-m", message],
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        capture_output=True, text=True,
+    )
+    if proc.returncode:
+        raise ConflictError("Cannot create candidate commit; check Git identity and configuration")
+    return proc.stdout.strip()
+
+
+def _apply_candidate(run: Path, state: dict, repo: Path, intent: dict, patch: bytes) -> None:
+    """Reserve HEAD and its referent before touching the real index.
+
+    Closing stdin without a commit aborts the prepared Git transaction.
+    """
+    parent = intent["target_prev_head"]
+    branch = intent["target_branch"]
+    sha = intent.get("commit_sha")
+    update = f"update HEAD {sha} {parent}" if sha else f"verify HEAD {parent}"
+    with subprocess.Popen(
+        _git_argv(repo, "update-ref", "--stdin"), env=_git_env(),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    ) as proc:
+        try:
+            proc.stdin.write(f"start\n{update}\nprepare\n")
+            proc.stdin.flush()
+            if proc.stdout.readline() != "start: ok\n" or proc.stdout.readline() != "prepare: ok\n":
+                raise ConflictError("Cannot lock expected target HEAD; retry land to reverify")
+            _check_target(repo, branch, parent)
+            state["workspace"]["land_intent"] = intent
+            commit(run, state)
+            if patch:
+                git(repo, "apply", "--index", data=patch)
+            _check_tree(repo, intent["candidate_tree_sha"])
+            if _target(repo) != (branch, parent):
+                raise ConflictError("Target moved during apply; inspect staged changes")
+            output, _ = proc.communicate("commit\n")
+            if proc.returncode or output != "commit: ok\n":
+                raise ConflictError("Target ref update failed; inspect HEAD and staged changes")
+        except BrokenPipeError as exc:
+            raise ConflictError("Target ref transaction interrupted; inspect HEAD and index") from exc
+    if sha:
+        _check_target(repo, branch, sha)
+        _check_commit(repo, sha, parent, intent["candidate_tree_sha"])
+
+
+def _reverify(run: Path, state: dict, locks: ExitStack | None, patch: bytes,
+              branch: str, head: str, sha: str, cmd: str, policy: str) -> dict:
+    """Record the pinned tree, run without the CLI lock, then reconcile fresh board state."""
+    ws = state["workspace"]
+    repo = Path(ws["repo"])
+    cfg = state.get("verify_config") or {}
+    timeout = int(cfg.get("timeout_sec", 300))
+    aid = str(uuid4())
+    log = run / "candidate_verifications" / aid / "verify.log"
+    record = dict(
+        attempt_id=aid, target_branch=branch, target_head=head, accepted_sha=sha,
+        base_commit=ws["base_commit"], started_at=timestamp(), outcome="running", exit_code=None,
+        candidate_tree_sha=None, cmd=config.redact_secrets(cmd), timeout_sec=timeout, policy=policy,
+        config_digest=verify_digest(cmd, policy, timeout), log_path=str(log),
+    )
+    result = dict(outcome="env_error", exit_code=None)
+    try:
+        log.parent.mkdir(parents=True)
+        with tempfile.TemporaryDirectory(prefix="relay_candidate_", dir=config.temp_dir()) as temp:
+            path = Path(temp)
+            git(repo, "worktree", "add", "--detach", temp, head)
+            try:
+                if patch:
+                    git(path, "apply", "--index", data=patch)
+                record["candidate_tree_sha"] = git(path, "write-tree").decode().strip()
+                state.setdefault("candidate_verifications", []).append(record)
+                commit(run, state)
+                if locks is not None:
+                    locks.close()
+                result = verification.execute(path, cmd, timeout, log)
+                if result["outcome"] == "pass":
+                    _check_tree(path, record["candidate_tree_sha"])
+                    if git(path, "rev-parse", "HEAD").decode().strip() != head:
+                        raise ConflictError("Verification moved candidate HEAD")
+            finally:
+                git(repo, "worktree", "remove", "--force", temp)
+    except ConflictError as exc:
+        result.update(outcome="tree_changed", error=str(exc))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result.update(outcome="env_error", error=f"Candidate setup or cleanup failed ({type(exc).__name__})")
+    finally:
+        if locks is not None:
+            locks.close()
+            locks.enter_context(locked(run))
+            fresh = load(run)
+            state.clear()
+            state.update(fresh)
+
+    attempts = state.setdefault("candidate_verifications", [])
+    saved = next((a for a in attempts if a["attempt_id"] == aid), None)
+    if saved != record and result["outcome"] == "pass":
+        raise ConflictError("Candidate verification record changed; retry land")
+    if saved is None:
+        attempts.append(record)
+        saved = record
+    saved.update(result, finished_at=timestamp())
+    audit(state, "candidate_verified", attempt_id=aid, outcome=result["outcome"])
+    commit(run, state)
+    if result["outcome"] != "pass":
+        raise ConflictError(f"Candidate verification {result['outcome']} ({aid}); "
+                            f"{result.get('error', 'inspect verify.log')}")
+    if (state.get("next") != "closed" or state.get("workspace") != ws
+            or _resolve_accepted_sha(state)[0] != sha or (state.get("verify_config") or {}) != cfg):
+        raise ConflictError("Accepted workspace or verification configuration changed; retry land")
+    preflight(run, state)
+    _check_target(repo, branch, head)
+    return saved
+
+
 def land(
     run: Path,
-    state: dict,
+    state: dict | None = None,
     *,
     commit_msg: str | None = None,
     sync_cmd: str | None = None,
     do_clean: bool = False,
     dry_run: bool = False,
     retry_sync: bool = False,
+    verify_cmd: str | None = None,
+    approve_reverify: bool = False,
+    skip_reverify: bool = False,
+    skip_reverify_reason: str | None = None,
 ) -> dict:
-    """Apply ONLY the accepted checkpoint SHA back onto target repo with crash-safe recovery."""
+    """Omit state for short CLI locks. Existing callers supplying state own its lock."""
+    if sum((verify_cmd is not None, approve_reverify, skip_reverify)) > 1:
+        raise ValueError("Choose only one candidate verification override")
+    if verify_cmd is not None and not verify_cmd.strip():
+        raise ValueError("--verify-cmd must not be empty")
+    if skip_reverify_reason is not None and not skip_reverify:
+        raise ValueError("--skip-reverify-reason requires --skip-reverify")
+    if dry_run and retry_sync:
+        raise ValueError("--dry-run cannot retry sync")
+    with ExitStack() as stack:
+        locks = stack if state is None else None
+        if state is None:
+            stack.enter_context(locked(run))
+            state = load(run)
+        return _land(
+            run, state, locks, commit_msg=commit_msg, sync_cmd=sync_cmd, do_clean=do_clean,
+            dry_run=dry_run, retry_sync=retry_sync, verify_cmd=verify_cmd,
+            approve_reverify=approve_reverify, skip_reverify=skip_reverify,
+            skip_reverify_reason=skip_reverify_reason,
+        )
+
+
+def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | None,
+          sync_cmd: str | None, do_clean: bool, dry_run: bool, retry_sync: bool,
+          verify_cmd: str | None, approve_reverify: bool, skip_reverify: bool,
+          skip_reverify_reason: str | None) -> dict:
     ws = state.get("workspace")
     if not ws or ws.get("mode") != "git":
         raise ValueError("Land requires a Git worktree workspace")
@@ -447,101 +621,100 @@ def land(
 
     accepted_sha, accepted_rev = _resolve_accepted_sha(state)
     wt = Path(ws["worktree_path"])
-    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").decode().strip()
-    if branch == "HEAD":
-        raise ValueError(f"Target repo {repo} is in detached HEAD state; checkout a branch first")
-
+    branch, prev_head = _target(repo)
     patch = git(wt, "diff", "--no-ext-diff", "--no-textconv", "--binary", ws["base_commit"], accepted_sha, "--")
     files = names(git(wt, "diff", "--name-only", "-z", ws["base_commit"], accepted_sha, "--"))
-
-    # Path B: Crash recovery if prior land committed to repo right before state.json was persisted
-    intent = ws.get("land_intent")
-    if intent and intent.get("accepted_sha") == accepted_sha and intent.get("target_branch") == branch:
-        cur_head = git(repo, "rev-parse", "HEAD").decode().strip()
-        if cur_head != intent.get("target_prev_head") and not git(repo, "status", "--porcelain", "-uall"):
-            # Verify the new commit matches the exact accepted patch
-            applied_patch = git(
-                repo, "diff", "--no-ext-diff", "--no-textconv", "--binary",
-                intent["target_prev_head"], cur_head, "--",
-            )
-            if applied_patch == patch:
-                ws.update(
-                    lifecycle="merged",
-                    landed_branch=branch,
-                    landed_commit=cur_head,
-                    updated=timestamp(),
-                )
-                ws.pop("land_intent", None)
-                audit(state, "land_recovered", landed_commit=cur_head, accepted_sha=accepted_sha[:8])
-                commit(run, state)
-                synced = False
-                sync_output = ""
-                if sync_cmd:
-                    ws["sync_cmd"] = sync_cmd
-                    ok, out = _run_sync(repo, sync_cmd)
-                    ws["sync_status"] = "ok" if ok else "failed"
-                    ws["sync_error"] = None if ok else out
-                    commit(run, state)
-                    if not ok:
-                        raise ValueError(f"Recovered merged commit {cur_head[:8]}, but sync failed: {out}")
-                    synced = True
-                    sync_output = out
-                cleaned = False
-                if do_clean:
-                    clean(run, state, force=False)
-                    commit(run, state)
-                    cleaned = True
-                return dict(
-                    repo=str(repo), branch=branch, checkpoint_rev=accepted_rev, accepted_sha=accepted_sha,
-                    files=files, dry_run=False, committed=True, commit_sha=cur_head,
-                    synced=synced, sync_output=sync_output, cleaned=cleaned, recovered=True,
-                )
-
-    # Normal preflight (verify worktree has no unreviewed edits beyond current checkpoint)
-    preflight(run, state)
-    if git(repo, "status", "--porcelain", "-uall"):
-        raise ConflictError(f"Target repo {repo} has uncommitted changes; commit or stash first")
-    if patch:
-        git(repo, "apply", "--check", "--index", data=patch)
-
     result = dict(
-        repo=str(repo),
-        branch=branch,
-        checkpoint_rev=accepted_rev,
-        accepted_sha=accepted_sha,
-        files=files,
-        dry_run=bool(dry_run),
-        committed=False,
-        commit_sha=None,
-        synced=False,
-        cleaned=False,
-        recovered=False,
+        repo=str(repo), branch=branch, checkpoint_rev=accepted_rev, accepted_sha=accepted_sha,
+        files=files, dry_run=bool(dry_run), committed=False, commit_sha=None,
+        synced=False, cleaned=False, recovered=False,
     )
-    if dry_run:
-        return result
 
-    prev_head = git(repo, "rev-parse", "HEAD").decode().strip()
-    ws["land_intent"] = dict(
-        target_branch=branch,
-        target_prev_head=prev_head,
-        accepted_sha=accepted_sha,
-        started_at=timestamp(),
-    )
-    commit(run, state)
+    # A published commit can outlive a crash before the merged board write.
+    intent = ws.get("land_intent")
+    if intent:
+        if intent["accepted_sha"] != accepted_sha or intent["target_branch"] != branch:
+            raise ConflictError("Previous land intent for another delivery or branch; inspect before retry")
+        parent = intent["target_prev_head"]
+        if prev_head != parent:
+            _check_target(repo, branch, prev_head)
+            if intent.get("candidate_tree_sha"):
+                if prev_head != intent.get("commit_sha"):
+                    raise ConflictError("Target changed after land intent; inspect before retry")
+                _check_commit(repo, prev_head, parent, intent["candidate_tree_sha"])
+                result.update(candidate_tree_sha=intent["candidate_tree_sha"],
+                              candidate_attempt_id=intent["candidate_attempt_id"])
+            else:
+                applied = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", parent, prev_head, "--")
+                if applied != patch or git(repo, "show", "-s", "--format=%P", prev_head).decode().strip() != parent:
+                    raise ConflictError("Target differs from previous land intent; inspect before retry")
+            result.update(recovered=True, committed=True, commit_sha=prev_head)
+            sync_cmd = sync_cmd or intent.get("sync_cmd")
+            if dry_run:
+                return result
 
-    if patch:
-        git(repo, "apply", "--index", data=patch)
-    if commit_msg and files:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "commit", "-m", commit_msg],
-            env=env, capture_output=True, text=True,
-        )
-        if proc.returncode:
-            raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "git commit failed")
-        result["committed"] = True
-        result["commit_sha"] = git(repo, "rev-parse", "HEAD").decode().strip()
+    if not result["recovered"]:
+        preflight(run, state)
+        _check_target(repo, branch, prev_head)
+        if patch:
+            git(repo, "apply", "--check", "--index", data=patch)
+        if dry_run:
+            return result
 
+        cfg = state.get("verify_config") or {}
+        policy = "explicit" if verify_cmd is not None else cfg.get("policy", "off")
+        cmd = verify_cmd or (cfg.get("cmd") if policy in ("ask", "auto") else None)
+        candidate = None
+        if skip_reverify:
+            audit(state, "candidate_waived", target_branch=branch, target_head=prev_head,
+                  accepted_sha=accepted_sha, skip_reverify=True,
+                  reason=config.redact_secrets(skip_reverify_reason or ""))
+            result["skip_reverify"] = True
+        elif prev_head != ws["base_commit"] and cmd:
+            if policy == "ask" and not approve_reverify:
+                raise ConflictError("Target moved; authorize candidate tests with --approve-reverify or --verify-cmd")
+            candidate = _reverify(run, state, locks, patch, branch, prev_head, accepted_sha, cmd, policy)
+            ws = state["workspace"]
+            result.update(candidate_tree_sha=candidate["candidate_tree_sha"],
+                          candidate_attempt_id=candidate["attempt_id"])
+
+        intent = dict(target_branch=branch, target_prev_head=prev_head, accepted_sha=accepted_sha,
+                      started_at=timestamp(), sync_cmd=sync_cmd)
+        if candidate:
+            tree_sha = candidate["candidate_tree_sha"]
+            intent.update(candidate_tree_sha=tree_sha, candidate_attempt_id=candidate["attempt_id"])
+            if commit_msg and files:
+                intent["commit_sha"] = _candidate_commit(repo, prev_head, tree_sha, commit_msg)
+        if candidate:
+            _apply_candidate(run, state, repo, intent, patch)
+            result.update(committed=bool(intent.get("commit_sha")), commit_sha=intent.get("commit_sha"))
+        else:
+            ws["land_intent"] = intent
+            commit(run, state)
+            try:
+                _check_target(repo, branch, prev_head)
+            except ConflictError:
+                ws.pop("land_intent")
+                commit(run, state)
+                raise
+            if patch:
+                git(repo, "apply", "--index", data=patch)
+            if _target(repo) != (branch, prev_head):
+                raise ConflictError("Target moved during apply; inspect staged changes")
+            if commit_msg and files:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), "commit", "-m", commit_msg],
+                    env=env, capture_output=True, text=True,
+                )
+                if proc.returncode:
+                    raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "git commit failed")
+                result["commit_sha"] = git(repo, "rev-parse", "HEAD").decode().strip()
+                result["committed"] = True
+
+    if result.get("candidate_tree_sha"):
+        ws.update(candidate_tree_sha=result["candidate_tree_sha"],
+                  candidate_attempt_id=result["candidate_attempt_id"])
     # Persist merged state IMMEDIATELY after Git commit before running external sync command
     ws.update(
         lifecycle="merged",
@@ -553,7 +726,8 @@ def land(
         sync_error=None,
     )
     ws.pop("land_intent", None)
-    audit(state, "landed", accepted_sha=accepted_sha[:8], landed_commit=result["commit_sha"])
+    audit(state, "land_recovered" if result["recovered"] else "landed",
+          accepted_sha=accepted_sha[:8], landed_commit=result["commit_sha"])
     commit(run, state)
 
     if sync_cmd:

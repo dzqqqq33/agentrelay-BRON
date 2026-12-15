@@ -110,15 +110,15 @@ def run_demo(keep: bool = False) -> dict:
         print("[5/7] Reviewer sees queued steering note & sends REVISE -> Worker adds docstring -> v2 READY_FOR_REVIEW...", flush=True)
         store.post_event(run, actor="reviewer", at=2, kind="REVISE", body="Incorporate queued steering note: add docstring.")
         (wt / "calc.py").write_text('def add(a, b):\n    """Return the sum of a and b."""\n    return a + b\n', encoding="utf-8")
-        # Clear queued steering as delivered/addressed for manual mock demo
         with store.locked(run):
             st = store.load(run)
-            for item in st["steering"]:
-                if item["status"] == "queued":
-                    item["status"] = "injected"
-                    item["delivered_gate_seq"] = 3
+            store.inject_steering(st, store.pending_steering(st), "demo-worker", 3)
             store.commit(run, st)
-        r2 = store.post_event(run, actor="worker", at=3, kind="READY_FOR_REVIEW", body="Added docstring per steering note.")
+        r2 = store.post_event(
+            run, actor="worker", at=3, kind="READY_FOR_REVIEW", body="Added docstring per steering note.",
+            steer_dispositions=[dict(id=steer_res["steering"]["id"], disposition="adopted",
+                                     evidence="calc.py add() documents the sum of a and b.")],
+        )
         sha2 = r2["event"]["checkpoint_sha"]
         v2 = store.load(run)["verifications"][-1]
         print(f"      Delivery #4 locked to SHA {sha2[:8]}; verification {v2['verify_id']} awaiting approval ({v2['status']})", flush=True)

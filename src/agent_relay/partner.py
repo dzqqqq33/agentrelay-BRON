@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from uuid import uuid4
 
 from . import providers, runtime, store
 
@@ -14,7 +15,7 @@ RESOLVE_MODES = ("relay", "dispatch", "debate", "panel_r1", "review", "handoff")
 ISOLATED_MODES = frozenset(("debate", "panel_r1"))
 LAUNCH_KINDS = ("main", "fork")
 TASK_GRACE_SECONDS = 30.0
-MAX_BACKFLOW_NOTES = 50
+DISPOSITIONS = ("adopted", "deferred", "dismissed")
 _TERMINAL_TASK_STATES = frozenset(("finished", "completed", "done", "failed", "cancelled", "stopped", "error"))
 _TERMINAL_LINE_RE = re.compile(r"\b(finished|completed|done|failed|cancelled|stopped)\b", re.IGNORECASE)
 _SESSION_TOKEN_RE = re.compile(r"\bsession(?:_id)?=([^\s,;]+)")
@@ -100,6 +101,8 @@ def _default_record(owner_id: str, provider: str | None = None, *, slot: str = D
         "active_task": None,
         "fork_sessions": [],
         "pending_backflow": [],
+        "delivered_backflow": [],
+        "backflow_seq": 0,
         "inherit_handoff": None,
         "previous_partner_session_id": None,
         "previous_owner_id": None,
@@ -118,6 +121,9 @@ def _normalize_record(
     rec = _default_record(owner_id, fallback_provider, slot=norm_slot)
     if isinstance(raw, dict):
         rec.update(raw)
+        # Keep raw untouched for the migration comparison, including status-only upgrades.
+        if isinstance(raw.get("pending_backflow"), list):
+            rec["pending_backflow"] = [dict(n) if isinstance(n, dict) else n for n in raw["pending_backflow"]]
     rec["version"] = SCHEMA_VERSION
     rec["owner_id"] = owner_id
     rec["slot"] = norm_slot
@@ -125,8 +131,34 @@ def _normalize_record(
         rec["provider"] = fallback_provider or "codex"
     if not isinstance(rec.get("fork_sessions"), list):
         rec["fork_sessions"] = []
-    if not isinstance(rec.get("pending_backflow"), list):
-        rec["pending_backflow"] = []
+    seq = rec["backflow_seq"]
+    if type(seq) is not int or seq < 0:
+        raise ValueError("Invalid partner backflow counter")
+    seen = set()
+    for key in ("pending_backflow", "delivered_backflow"):
+        if not isinstance(rec[key], list):
+            raise ValueError(f"Invalid {key}")
+        for note in rec[key]:
+            if not isinstance(note, dict) or not isinstance(note.get("summary"), str):
+                raise ValueError("Invalid backflow note")
+            if key == "pending_backflow":
+                if note.setdefault("status", "pending") != "pending":
+                    raise ValueError("Invalid pending status")
+                if "id" not in note:
+                    continue  # Assign after scanning existing IDs.
+            elif (note.get("status") not in ("delivered", *DISPOSITIONS) or not note.get("batch_id")
+                  or not {"delivered_at", "delivered_run", "attempt"} <= note.keys()):
+                raise ValueError("Invalid backflow receipt")
+            bid = note.get("id")
+            if not isinstance(bid, str) or not re.fullmatch(r"bf-[1-9][0-9]*", bid) or bid in seen:
+                raise ValueError("Invalid or duplicate backflow ID")
+            seen.add(bid)
+            seq = max(seq, int(bid[3:]))
+    for note in rec["pending_backflow"]:
+        if "id" not in note:
+            seq += 1
+            note["id"] = f"bf-{seq}"
+    rec["backflow_seq"] = seq
     return rec
 
 
@@ -139,13 +171,18 @@ def _read_record(
 ) -> tuple[dict, bool]:
     norm_slot = _validate_slot(slot)
     path = partner_path(root, owner_id, slot=norm_slot)
-    if not path.is_file():
-        return _default_record(owner_id, fallback_provider, slot=norm_slot), False
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return _default_record(owner_id, fallback_provider, slot=norm_slot), False
-    return _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot), True
+    if not isinstance(raw, dict) or raw.get("owner_id", owner_id) != owner_id or raw.get("slot", norm_slot) != norm_slot:
+        raise ValueError("Invalid partner record or mismatched owner/slot")
+    rec = _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot)
+    # All callers hold the slot lock. Persist migrations even on read-only lookups.
+    changed = _sync_active_batch(root, rec)
+    if changed or rec != raw:
+        _write_record(root, owner_id, rec, slot=norm_slot)
+    return rec, True
 
 
 def _write_record(root: Path, owner_id: str, rec: dict, *, slot: str = DEFAULT_SLOT) -> None:
@@ -497,6 +534,8 @@ def record_launch(
     status_file: str | None = None,
     consume_handoff: bool = False,
     consume_backflow: bool = False,
+    backflow_ids: list[str] | None = None,
+    attempt: str | None = None,
     slot: str = DEFAULT_SLOT,
 ) -> dict:
     owner_id = _validate_owner_id(owner_id)
@@ -512,7 +551,25 @@ def record_launch(
     pdir = partners_dir(root)
     with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
         rec, _ = _read_record(root, owner_id, fallback_provider=provider, slot=norm_slot)
-        refresh_busy_state(root, rec)
+        busy = refresh_busy_state(root, rec)["busy"]
+        batch = None
+        if kind == "main" and consume_backflow:
+            pending = rec["pending_backflow"]
+            selected = {n["id"] for n in pending} if backflow_ids is None else set(backflow_ids)
+            if selected and (busy or (session_id and rec.get("partner_session_id") not in (None, session_id))):
+                raise store.ConflictError("Partner busy or changed. Resolve again before consuming backflow.")
+            if selected - {n["id"] for n in pending}:
+                raise store.ConflictError("Stale backflow snapshot. Resolve again.")
+            if selected:
+                batch = str(uuid4())
+                now = store.timestamp()
+                for note in pending:
+                    if note["id"] in selected:
+                        note.update(status="delivered", batch_id=batch, delivered_at=now,
+                                    delivered_run=str(relay_run) if relay_run else None, attempt=attempt)
+                        rec["delivered_backflow"].append(note)
+                rec["pending_backflow"] = [n for n in pending if n["id"] not in selected]
+                rec["active_backflow_batch"] = batch if relay_run else None
         if provider:
             rec["provider"] = provider
         if kind == "main":
@@ -531,14 +588,12 @@ def record_launch(
                 }
             if consume_handoff:
                 rec["inherit_handoff"] = None
-            if consume_backflow:
-                rec["pending_backflow"] = []
         else:
             if session_id and session_id != rec.get("partner_session_id"):
                 if session_id not in rec["fork_sessions"]:
                     rec["fork_sessions"].append(session_id)
         _write_record(root, owner_id, rec, slot=norm_slot)
-        return dict(rec)
+        return dict(rec, backflow_batch=batch)
 
 
 def _same_run_ref(active_val: str | None, candidate: str | None) -> bool:
@@ -592,14 +647,15 @@ def record_finish(
                     rec["fork_sessions"].append(session_id)
             if bf_text:
                 notes = rec.setdefault("pending_backflow", [])
+                rec["backflow_seq"] += 1
                 notes.append({
+                    "id": f"bf-{rec['backflow_seq']}",
+                    "status": "pending",
                     "time": store.timestamp(),
                     "session_id": session_id,
                     "relay_run": str(relay_run) if relay_run else None,
                     "summary": bf_text,
                 })
-                if len(notes) > MAX_BACKFLOW_NOTES:
-                    rec["pending_backflow"] = notes[-MAX_BACKFLOW_NOTES:]
         _write_record(root, owner_id, rec, slot=norm_slot)
         return dict(rec)
 
@@ -758,3 +814,125 @@ def list_forks(root: Path, *, owner_id: str | None = None, slot: str | None = No
         "fork_count": len(disposable),
         "primary_count": len(all_primaries),
     }
+
+
+def _requeue(rec: dict, note: dict, actor: str, reason: str) -> None:
+    receipt = {key: note.pop(key) for key in ("batch_id", "delivered_run", "attempt", "delivered_at")}
+    receipt.update(requeued_at=store.timestamp(), actor=actor, reason=reason)
+    note.setdefault("history", []).append(receipt)
+    note["status"] = "pending"
+    rec["delivered_backflow"].remove(note)
+    rec["pending_backflow"].append(note)
+
+
+def _update_batch(rec: dict, batch: str, run: str, attempt: dict, stopped: bool) -> bool:
+    """Bind Turn 1 only. Never replay a delivery whose outcome is uncertain."""
+    changed = False
+    if attempt.get("gate_seq", 1) != 1 and not stopped:
+        return False
+    aid = attempt.get("attempt_id")
+    status = attempt.get("status")
+    for note in list(rec["delivered_backflow"]):
+        if (note["status"] != "delivered" or note["batch_id"] != batch
+                or note["delivered_run"] != run or (aid and note["attempt"] not in (None, aid))):
+            continue
+        if aid and not note["attempt"]:
+            note["attempt"] = aid
+            changed = True
+        if stopped or attempt.get("cancelled") or status in ("failed_to_start", "aborted_before_start", "cancelled"):
+            _requeue(rec, note, "runtime", "STOP" if stopped else status or "cancelled")
+            changed = True
+    return changed
+
+
+def _sync_active_batch(root: Path, rec: dict) -> bool:
+    # Atomic board snapshots need no board lock. Also recovers interrupted callbacks.
+    batch = rec.get("active_backflow_batch")
+    run = rec.get("active_relay_run")
+    if not batch or not run:
+        return False
+    try:
+        board = json.loads(_resolve_run_state_path(root, run).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(board, dict):
+        return False
+    attempts, events = board.get("attempts", []), board.get("events", [])
+    if not isinstance(attempts, list) or not isinstance(events, list):
+        return False
+    first = next((a for a in attempts if isinstance(a, dict) and a.get("role", "worker") == "worker"), {})
+    last = events[-1] if events else {}
+    return _update_batch(rec, batch, run, first, isinstance(last, dict) and last.get("kind") == "STOP")
+
+
+def sync_backflow(root: Path, owner_id: str, *, slot: str, batch_id: str, run: str, attempt: dict) -> None:
+    """Handle pipeline backends that report launch results outside the local board."""
+    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
+        rec, _ = _read_record(root, owner_id, slot=slot)
+        if _update_batch(rec, batch_id, run, attempt, False):
+            _write_record(root, owner_id, rec, slot=slot)
+
+
+def resolve_backflow(
+    root: Path, owner_id: str, note_id: str, *, batch_id: str, actor: str,
+    disposition: str, evidence: str | None = None, reason: str | None = None,
+    resolved_run: str | None = None, resolved_sha: str | None = None,
+    slot: str = DEFAULT_SLOT,
+) -> dict:
+    owner_id = _validate_owner_id(owner_id)
+    actor = _validate_token(actor, "actor")
+    if evidence is not None and not isinstance(evidence, str):
+        raise ValueError("Evidence must be text")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("Reason must be text")
+    if disposition not in DISPOSITIONS:
+        raise ValueError("Invalid backflow disposition")
+    if disposition == "adopted" and not evidence:
+        raise ValueError("Adoption requires evidence")
+    if disposition != "adopted" and not reason:
+        raise ValueError("Deferring or dismissing requires a reason")
+    if resolved_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", resolved_sha):
+        raise ValueError("Invalid resolved SHA")
+    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
+        rec, _ = _read_record(root, owner_id, slot=slot)
+        for note in rec["delivered_backflow"]:
+            if note["id"] != note_id or note["batch_id"] != batch_id:
+                continue
+            fields = dict(status=disposition, disposition=disposition, actor=actor,
+                          evidence=store.bounded_text(evidence) if evidence else None,
+                          reason=store.bounded_text(reason) if reason else None,
+                          resolved_run=resolved_run or note["delivered_run"], resolved_sha=resolved_sha)
+            if note["status"] == "delivered":
+                note.update(fields, resolved_at=store.timestamp())
+                _write_record(root, owner_id, rec, slot=slot)
+            elif any(note.get(k) != v for k, v in fields.items()):
+                raise store.ConflictError("Backflow already resolved with a different receipt")
+            return note
+        raise store.ConflictError("Unknown or stale backflow delivery")
+
+
+def requeue_backflow(
+    root: Path, owner_id: str, note_id: str, *, batch_id: str, actor: str, reason: str,
+    delivered_run: str | None = None, attempt: str | None = None, slot: str = DEFAULT_SLOT,
+) -> dict:
+    owner_id = _validate_owner_id(owner_id)
+    actor = _validate_token(actor, "actor")
+    if not isinstance(reason, str):
+        raise ValueError("Reason must be text")
+    reason = store.bounded_text(reason)
+    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
+        rec, _ = _read_record(root, owner_id, slot=slot)
+        for note in rec["pending_backflow"] + rec["delivered_backflow"]:
+            if note["id"] != note_id:
+                continue
+            pending = note["status"] == "pending"
+            receipt = (note.get("history") or [{}])[-1] if pending else note
+            if (receipt.get("batch_id") != batch_id or note["status"] not in ("pending", "delivered")
+                    or (delivered_run is not None and receipt.get("delivered_run") != delivered_run)
+                    or (attempt is not None and receipt.get("attempt") != attempt)):
+                break
+            if not pending:
+                _requeue(rec, note, actor, reason)
+                _write_record(root, owner_id, rec, slot=slot)
+            return note
+        raise store.ConflictError("Unknown, resolved or stale backflow delivery")
