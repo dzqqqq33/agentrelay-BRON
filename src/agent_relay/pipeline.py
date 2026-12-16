@@ -769,10 +769,25 @@ def execute_panel(
                 partner_action = "resume_lead_session"
 
     partner_ctx = _format_partner_context(partner_decision)
-    brief_parts = [
+    task_title = ""
+    raw_lines = spec_md.splitlines()
+    tb_start = next((i + 1 for i, ln in enumerate(raw_lines) if ln.strip().lower() == "## task brief"), 0)
+    for ln in raw_lines[tb_start:]:
+        s = ln.strip()
+        if not s or s.startswith("<!--") or set(s) <= {"-", "=", "*"}:
+            continue
+        s = s.lstrip("#").strip()
+        if s.lower() in ("task brief", "目标", "背景", "背景与目标"):
+            continue
+        task_title = s[:120]
+        break
+    brief_parts = []
+    if task_title:
+        brief_parts.append(f"# {task_title}")
+    brief_parts.extend([
         f"Execute locked specification for panel `{panel_id}` (digest `{spec_data['spec_digest']}`).",
         "Follow the plan, invariants, and file scope strictly. Run tests before posting READY_FOR_REVIEW.",
-    ]
+    ])
     if executor.dispatch_mode == "in_session_subagent":
         brief_parts.extend(["", _format_in_session_subagent_brief(executor)])
     brief_parts.extend(["", spec_md.strip()])
