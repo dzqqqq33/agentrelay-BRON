@@ -331,6 +331,7 @@ def init_panel(
     state_root: Path,
     *,
     brief: str | Path,
+    literal_brief: bool = False,
     repo: Path | str,
     owner_id: str | None = None,
     profile: roles.WorkflowProfile | Path | str | None = None,
@@ -343,7 +344,7 @@ def init_panel(
     default_approach_id: str | None = None,
 ) -> dict:
     """Initialize a new multi-agent blind analysis panel (optionally auto-weighted by --focus)."""
-    brief_text = _read_brief_input(brief)
+    brief_text = str(brief).strip() if literal_brief else _read_brief_input(brief)
     if not brief_text:
         raise ValueError("Panel brief must be non-empty")
     repo_path = Path(repo).expanduser().resolve()
@@ -418,6 +419,7 @@ def submit_r1(
     payload: dict | None = None,
     json_file: Path | str | None = None,
     session_id: str | None = None,
+    allow_verify_proposal: bool = True,
 ) -> dict:
     """Submit a validated R1 stance JSON for an analyst (used by host/manual roles or external runs)."""
     if payload is None and json_file is None:
@@ -444,6 +446,11 @@ def submit_r1(
             raise ValueError(f"Unknown analyst role_id {role_id!r}. Valid analysts: {valid}")
 
         out_path = pdir / "r1" / f"{_safe_role_filename(role_id)}.json"
+        # Fail closed if interrupted while replacing a previously trusted submission.
+        previous = st["r1_submissions"].get(role_id)
+        if not allow_verify_proposal and previous and previous.get("allow_verify_proposal", True):
+            previous["allow_verify_proposal"] = False
+            save_panel(state_root, panel_id, st)
         store.atomic_write(out_path, json.dumps(clean, ensure_ascii=False, indent=2) + "\n")
         norm_weights = prof.normalized_weights()
         st["r1_submissions"][role_id] = {
@@ -460,6 +467,8 @@ def submit_r1(
             "path": str(out_path),
             "approach_id": clean["approach_id"],
         }
+        if not allow_verify_proposal:
+            st["r1_submissions"][role_id]["allow_verify_proposal"] = False
         save_panel(state_root, panel_id, st)
         return {
             "panel_id": panel_id,
@@ -763,12 +772,11 @@ def _render_arbitration_md(arb: dict) -> str:
 def _select_verify_cmd(panel_state: dict, r1_map: dict[str, dict], preferred_roles: list[str], prof: roles.WorkflowProfile) -> str:
     if panel_state.get("verify_cmd"):
         return str(panel_state["verify_cmd"]).strip()
-    for rid in preferred_roles:
+    submissions = panel_state.get("r1_submissions", {})
+    for rid in dict.fromkeys([*preferred_roles, *r1_map]):
+        if not submissions.get(rid, {}).get("allow_verify_proposal", True):
+            continue
         cmd = (r1_map.get(rid) or {}).get("proposed_verify_cmd") or ""
-        if cmd.strip():
-            return cmd.strip()
-    for sub in r1_map.values():
-        cmd = sub.get("proposed_verify_cmd") or ""
         if cmd.strip():
             return cmd.strip()
     return prof.execution_backend.verify_cmd or ""
@@ -1329,9 +1337,12 @@ def lock_spec(state_root: Path, panel_id: str) -> dict:
     }
 
 
-def verify_locked_spec(state_root: Path, panel_id: str) -> tuple[dict, dict, str]:
+def verify_locked_spec(state_root: Path, panel_id: str, *, reader=None) -> tuple[dict, dict, str]:
     """Verify panel spec is locked and untampered; return (panel_state, spec_dict, spec_md_text)."""
-    st = load_panel(state_root, panel_id)
+    if reader is None:
+        def reader(path):
+            return path.read_text(encoding="utf-8")
+    st = json.loads(reader(panel_dir(state_root, panel_id) / "panel.json"))
     allowed_states = ("spec_locked", "executing", "in_review", "accepted", "completed", "escalated", "needs_user")
     if st["status"] not in allowed_states or not st.get("spec"):
         raise ValueError(
@@ -1342,7 +1353,7 @@ def verify_locked_spec(state_root: Path, panel_id: str) -> tuple[dict, dict, str
     if not spec_json_path.is_file() or not spec_md_path.is_file():
         raise FileNotFoundError(f"Locked spec files missing for panel {panel_id!r}")
 
-    spec_data = json.loads(spec_json_path.read_text(encoding="utf-8"))
+    spec_data = json.loads(reader(spec_json_path))
     expected = st["spec"]["digest"]
     embedded = spec_data.get("spec_digest")
     actual = compute_spec_digest(spec_data)
@@ -1351,7 +1362,7 @@ def verify_locked_spec(state_root: Path, panel_id: str) -> tuple[dict, dict, str
             f"Spec digest mismatch for panel {panel_id!r}: expected {expected[:12]}, "
             f"embedded={str(embedded)[:12]}, computed={actual[:12]}"
         )
-    spec_md = spec_md_path.read_text(encoding="utf-8")
+    spec_md = reader(spec_md_path)
     if expected not in spec_md:
         raise ValueError(f"Spec digest {expected[:12]} missing from spec.md for panel {panel_id!r}")
     return st, spec_data, spec_md

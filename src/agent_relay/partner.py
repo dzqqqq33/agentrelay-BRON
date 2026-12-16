@@ -67,15 +67,18 @@ def partners_dir(root: Path) -> Path:
     return Path(root).expanduser().resolve() / "partners"
 
 
-def partner_path(root: Path, owner_id: str, slot: str = DEFAULT_SLOT) -> Path:
-    base = partners_dir(root)
+def partner_filename(owner_id: str, slot: str = DEFAULT_SLOT) -> str:
+    """Return the record filename before resolution, for checking the entry itself."""
     norm_slot = _validate_slot(slot)
     owner_stem = safe_owner_id(owner_id)
     if norm_slot == DEFAULT_SLOT:
-        fname = f"{owner_stem}.json"
-    else:
-        fname = f"{owner_stem}__{safe_slot_id(norm_slot)}.json"
-    target = (base / fname).resolve()
+        return f"{owner_stem}.json"
+    return f"{owner_stem}__{safe_slot_id(norm_slot)}.json"
+
+
+def partner_path(root: Path, owner_id: str, slot: str = DEFAULT_SLOT) -> Path:
+    base = partners_dir(root)
+    target = (base / partner_filename(owner_id, slot)).resolve()
     if not target.is_relative_to(base):
         raise ValueError(f"Unsafe partner path resolved for owner_id={owner_id!r}, slot={norm_slot!r}")
     return target
@@ -162,6 +165,16 @@ def _normalize_record(
     return rec
 
 
+def partner_snapshot(raw: dict, owner_id: str, fallback_provider: str | None = None,
+                     *, slot: str = DEFAULT_SLOT) -> dict:
+    """Normalize a decoded snapshot without locks, active-run lookups or migration writes."""
+    owner_id = _validate_owner_id(owner_id)
+    norm_slot = _validate_slot(slot)
+    if not isinstance(raw, dict) or raw.get("owner_id", owner_id) != owner_id or raw.get("slot", norm_slot) != norm_slot:
+        raise ValueError("Invalid partner record or mismatched owner/slot")
+    return _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot)
+
+
 def _read_record(
     root: Path,
     owner_id: str,
@@ -175,9 +188,7 @@ def _read_record(
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return _default_record(owner_id, fallback_provider, slot=norm_slot), False
-    if not isinstance(raw, dict) or raw.get("owner_id", owner_id) != owner_id or raw.get("slot", norm_slot) != norm_slot:
-        raise ValueError("Invalid partner record or mismatched owner/slot")
-    rec = _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot)
+    rec = partner_snapshot(raw, owner_id, fallback_provider, slot=norm_slot)
     # All callers hold the slot lock. Persist migrations even on read-only lookups.
     changed = _sync_active_batch(root, rec)
     if changed or rec != raw:

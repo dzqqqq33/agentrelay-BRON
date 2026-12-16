@@ -1,6 +1,8 @@
 """Command-line entrypoint for agent-relay (`relay` / `agent-relay`)."""
 import argparse
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -455,6 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_xst.add_argument("--relay-bin")
     p_xst.add_argument("--json", dest="as_json", action="store_true")
 
+    p_mcp = sub.add_parser("mcp", help="serve MCP over stdio (read/write by default)")
+    p_mcp.add_argument("--readonly", action="store_true", help="disable writes regardless of role")
+    p_mcp.add_argument("--role", choices=("operator", "worker", "reviewer", "readonly"), default="operator")
+    p_mcp.add_argument("--run", help="restrict access to a single run UUID")
+    p_mcp.add_argument("--state-root", type=Path, help="override the relay home directory")
+
     # serve / demo
     p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
     p_srv.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
@@ -479,7 +487,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "mcp":
+        from .mcp_server import serve
+        # argparse normally repeats rejected values, which may contain credentials.
+        try:
+            with redirect_stderr(io.StringIO()):
+                args = parser.parse_args(argv)
+        except SystemExit as exc:
+            if exc.code:
+                print(config.redact_secrets("Invalid MCP arguments. See relay mcp --help."), file=sys.stderr)
+            raise
+        return serve(state_root=args.state_root, role=args.role, run_id=args.run, readonly=args.readonly)
     args = parser.parse_args(argv)
+
     runs_root = config.runs_root()
     wt_root = config.worktree_root()
 

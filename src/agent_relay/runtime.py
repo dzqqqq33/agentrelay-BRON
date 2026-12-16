@@ -749,15 +749,18 @@ def helper_kill(run: Path, name: str, *, remove_worktree: bool = False, grace: f
 
 # ---------- Out-of-lock Verification Runner (off / ask / auto) ----------
 
-def run_verification(run: Path, verify_id: str) -> dict:
+def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = None,
+                     report_execution: bool = False) -> dict:
     """Execute an approved/queued verification command OUTSIDE the board lock on its locked SHA."""
     with locked(run):
         state = load(run)
         v = next((x for x in state.get("verifications", []) if x["verify_id"] == verify_id), None)
         if not v:
             raise ValueError(f"Unknown verification ID: {verify_id}")
+        if expected_sha is not None and v["checkpoint_sha"] != expected_sha:
+            raise ConflictError("Verification SHA mismatch")
         if v["status"] != "queued":
-            return dict(v)
+            return dict(v, executed=False) if report_execution else dict(v)
         ws = state.get("workspace")
         if not ws or ws.get("mode") != "git":
             raise ValueError("Verification requires a Git workspace")
@@ -841,7 +844,7 @@ def run_verification(run: Path, verify_id: str) -> dict:
             elif outcome in ("env_error", "timeout", "unknown"):
                 escalate(state, f"Verification {verify_id} ended with {outcome}", log_path)
         commit(run, state)
-        return dict(v)
+        return dict(v, executed=True) if report_execution else dict(v)
 
 
 def _sync_partner_after_attempt(run: Path, state: dict, part: dict, sid: str, smode: str) -> None:

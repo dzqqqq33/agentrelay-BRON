@@ -116,6 +116,32 @@ printf '%s\n' 'Reviewed tests and scope.' | relay post "$RUN" --as reviewer --at
 
 Use the current gate and delivery SHA from `relay show "$RUN"`. Omit `--sha` for non-Git runs. See [the steering protocol](PROTOCOL.md#3-non-interrupting-soft-steering) for waivers, cancellations and reminders.
 
+### Connect an MCP client
+
+`relay mcp` runs a local stdio server using only the Python standard library. Start with read-only access. From the repository root, choose the registration command for [Codex](https://developers.openai.com/codex/mcp/) or [Claude Code](https://code.claude.com/docs/en/mcp).
+
+```bash
+codex mcp add relay -- "$PWD/bin/relay" mcp --readonly
+claude mcp add --transport stdio relay -- "$PWD/bin/relay" mcp --readonly
+```
+
+For a client that accepts an `mcpServers` map, install `relay` on its PATH or replace `relay` in `command` with the absolute path to `bin/relay`.
+
+```json
+{
+  "mcpServers": {
+    "relay": {
+      "command": "relay",
+      "args": ["mcp", "--readonly"]
+    }
+  }
+}
+```
+
+Ask the client to call `relay_list_runs`, then read `relay://runs/<UUID>/board`. To let a reviewer post on one board, replace `--readonly` with `--role reviewer --run <UUID>`. Use the ID from the list. Pass `--state-root <DIR>` to select the directory containing `runs/`, `partners/` and `panels/`.
+
+**Without restrictions the server grants operator access**, including verification, cancellation, panel writes and Git landing. Grant this only to a trusted client. A run binding limits scope but leaves the selected role's run permissions intact. See the [MCP contract](PROTOCOL.md#9-mcp-over-stdio) for roles, retries and trusted commands.
+
 ### Local vs. Remote `relay serve`
 
 - **Local machine (macOS / Linux desktop)**: Run `relay serve "$RUN" --open` to bind `127.0.0.1` and open the one-time bootstrap URL directly in your default browser — **no port forwarding needed**.

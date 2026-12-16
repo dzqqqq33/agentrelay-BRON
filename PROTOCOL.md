@@ -145,3 +145,68 @@ Queued notes count toward the unresolved total and cannot be waived. Send `REVIS
 - **Dual execution modes & automated read-only CLI review (`relay pipeline`)**:
   - `separate_session`: executes in an isolated worktree & partner slot, then runs a read-only CLI Reviewer (`ACCEPT` / `REVISE` / `ESCALATE`) that cannot bypass unresolved user steering or unsatisfied mandatory verification gates.
   - `in_session_subagent`: reuses the bound lead session via `--worker-session`, delegates implementation to a native in-session subagent, reviews in-place, and records `subagent_audit` from `events.jsonl` plus bounded 40-line read-only Codex child rollout backfill (`model`, `reasoning_effort`, `agent_path`).
+
+## 9. MCP over stdio
+
+Start `relay mcp [--state-root DIR] [--run UUID] [--role operator|reviewer|worker|readonly] [--readonly]` as a local subprocess. Each connection handles requests serially. No HTTP listener or MCP SDK is required.
+
+### Connection and errors
+
+1. Send a JSON-RPC 2.0 `initialize` request with `protocolVersion`, `clientInfo` (name and version) and `capabilities`. Check the returned version, server identity and tools/resources capabilities. Supported versions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`. The server proposes `2025-11-25` for an unknown version. Disconnect if the proposed version is unsuitable.
+2. Send `notifications/initialized` without an ID to complete the [handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Use `ping` to check liveness. Notifications receive no reply and cannot invoke tools.
+3. Discover tools and argument schemas with `tools/list`. Call `tools/call` with a tool `name` and an `arguments` object. Each request needs its own JSON-RPC ID. Use `resources/list` and `resources/read` with an exact URI for read-only data. Close stdin to finish.
+
+[Standard stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) carries one UTF-8 JSON object per line. A compatibility extension accepts a `Content-Length` header, a blank line and exactly that many UTF-8 bytes. Each response uses its request's framing. Limits are 8 KiB for headers, 1 MiB for requests and 4 MiB for responses. Malformed messages with a known boundary allow recovery. A lost frame boundary can end the connection. Stdout carries protocol frames only.
+
+JSON-RPC errors distinguish parse failures (`-32700`), invalid requests (`-32600`), unknown methods (`-32601`), invalid protocol parameters or unknown tools (`-32602`) and internal failures (`-32603`). [Tool results](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) include text in `content` and an object in `structuredContent`. Check `isError` for argument, permission and board conflicts. Inspect the verification outcome separately before relying on a test result.
+
+### Permissions and state
+
+| Effective role | Reads in scope | Allowed writes |
+| --- | --- | --- |
+| `operator` (default) | All | All tools below, subject to the board and verification gates |
+| `worker` | All | `relay_post` as worker for `NEED_DECISION`, `READY_FOR_REVIEW`, `BLOCKED` |
+| `reviewer` | All | `relay_post` as reviewer for `ANSWER`, `REVISE`, `ACCEPT`, `ESCALATE` |
+| `readonly` | All | None |
+
+`--readonly` overrides the role. Discovery and direct calls enforce the same permissions. The server trusts the local launcher to assign roles. Only an operator recording a human decision may post as `user`.
+
+`--state-root` selects the relay home, otherwise the server uses `RELAY_HOME` or the default relay home. The server derives its state directories and trusted configuration from that home, ignoring separate root and file overrides. A bound `--run` filters the run list, requires that ID on run calls and removes panel and partner access. Weight queries remain available. Read-only calls do not create boards, locks or partner records, migrate state or requeue backflow.
+
+Resources are `relay://runs`, `relay://runs/<UUID>/status`, `relay://runs/<UUID>/board`, `relay://panels`, `relay://panels/<panel_id>/state` and `relay://panels/<panel_id>/spec`. Board text comes from current state. Status and patch reads use the board snapshot without scanning external provider sessions. Spec reads check the locked digest and withhold the verification command. The run list resource includes inactive runs. Use literal IDs without percent encoding, query strings or fragments. Resources cannot select arbitrary files.
+
+### Tool arguments
+
+All 23 tools are available to an unbound operator. The live `inputSchema` defines required fields, types, bounds and enums. Unknown fields are rejected.
+
+| Read tool | Inputs and purpose |
+| --- | --- |
+| `relay_list_runs` | Set `include_all` to include closed runs. |
+| `relay_get_status` | `run_id` and optional `tail` for recent board events (0–100, default 10). |
+| `relay_get_diff` | `run_id` and `mode` of `full`, `incremental` or `review` for the delivery checkpoint. The default is `full`. A diff over 512 KiB requires local inspection. |
+| `relay_list_panels`, `relay_get_panel` | List panels or inspect one by `panel_id`. |
+| `relay_partner_show`, `relay_partner_backflow_list` | Supply `owner_id` and optionally `slot`. Show supports `all_slots`. |
+| `relay_weights_categories`, `relay_weights_recommend` | Inspect capability categories or request weights for `models` and `focus`. |
+
+Run writes take `run_id`. Read status first to obtain the current revision, delivery SHA and verification identifiers.
+
+| Write tool | Inputs and effect |
+| --- | --- |
+| `relay_post` | Supply `actor`, `at`, `kind` and `body`. Use `expected_sha` to pin review, `red` to escalate a worker request and `steer_dispositions` for the objects in section 3. The server binds each decision to its delivery. |
+| `relay_steer`, `relay_steer_clear` | Queue `body` with optional `resume` and `expected_revision`, or cancel pending notes by `target` (ID or `all`). |
+| `relay_cancel` | Use `action` of `PAUSE` (default) or `STOP` and an optional `reason`. This can terminate active processes. |
+| `relay_verify_approve`, `relay_verify_waive` | Supply `verify_id` and matching `sha`. A waiver requires a `reason`. |
+| `relay_verify_run` | Supply `verify_id` and optionally `sha`. Only a queued verification can start. Check `executed` and `status` to distinguish a skipped call from a passed or failed check. |
+| `relay_land` | Use `dry_run` to check applicability, `commit_msg` to commit, `clean` to remove the workspace and `retry_sync` for a previously recorded sync. See the candidate controls below. |
+| `relay_partner_backflow_resolve`, `relay_partner_backflow_requeue` | Supply `owner_id`, `note_id`, `batch_id`, `actor` and optional `slot`. Resolve with `disposition` and `evidence` or `reason`, optionally `resolved_run` and `resolved_sha`. Requeue with `reason` and optional `delivered_run` and `attempt`. |
+| `relay_panel_init` | Supply inline `brief` text and a `repo` inside the state root. Optional inputs include `panel_id`, `owner_id`, `focus`, `approach_options` and `default_approach_id`. File-like brief text is literal. |
+| `relay_panel_submit_r1` | Supply `panel_id`, `role_id` and a structured R1 `payload`. MCP submissions retain `proposed_verify_cmd` as evidence only. Arbitration excludes these proposals when selecting a command for the pipeline. |
+| `relay_panel_arbitrate`, `relay_panel_lock_spec` | Supply `panel_id`. Arbitration leaves challenges for explicit follow-up. Only a ready panel can lock. Neither tool launches analysts. |
+
+### Execution and retries
+
+Use a stable `request_id` for retries of the same post, steer or clear. The cache separates tools and acting identities. Use a new key for a new intent. A client timeout can leave a verification or landing in progress. Query status before retrying and inspect any interrupted publication as described in section 2.
+
+For a moved target, delivery approval does not authorize candidate verification. Choose at most one of `approve_reverify`, `verify_cmd` or `skip_reverify`. MCP accepts only an exact match to the registered verification command. MCP requires a nonempty `skip_reverify_reason` when skipping candidate verification. The client cannot supply a sync command, an arbitrary executable, a configuration file or an analyst launcher.
+
+Treat local state, registered workspaces and commands as trusted. A registered Git workspace may be outside the state root. A detached Git worktree shares repository data and provides no process sandbox. Output is bounded and redacted. Keep credentials out of board text, patches, briefs and test output because these can reach the connected client.
