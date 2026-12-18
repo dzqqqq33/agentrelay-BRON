@@ -1,6 +1,6 @@
 # Worker Collaboration Rules for `agent-relay` (Claude Code & Compatible CLIs)
 
-Authoritative protocol specification: [PROTOCOL.md](../PROTOCOL.md). Full Coordinator + Worker guide: [skills/agent-relay/SKILL.md](agent-relay/SKILL.md).
+Authoritative protocol specification: [PROTOCOL.md](../PROTOCOL.md). Full Coordinator + Worker guide: [skills/bron/SKILL.md](bron/SKILL.md).
 
 When launched as the `worker` inside an `agent-relay` run (Claude Code, DeepSeek, GLM, Kimi, or any Anthropic-compatible CLI), follow these rules strictly:
 

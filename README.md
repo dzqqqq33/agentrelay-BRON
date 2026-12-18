@@ -48,8 +48,8 @@ git clone "$RELAY_URL" agent-relay && (
     ln -s "$PWD/bin/relay" "$HOME/.local/bin/relay"
   fi
   for skills in "$HOME/.codex/skills" "$HOME/.claude/skills"; do
-    if [ ! -e "$skills/agent-relay" ]; then
-      ln -s "$PWD/skills/agent-relay" "$skills/agent-relay"
+    if [ ! -e "$skills/bron" ]; then
+      ln -s "$PWD/skills/bron" "$skills/bron"
     fi
   done
 )
@@ -66,11 +66,15 @@ If your Codex version uses [the user Skill directory](https://learn.chatgpt.com/
 
 Open the target project. The example uses a signed-in Codex CLI for the worker and reviewer. With only Claude Code installed, also request Claude Code for those two roles. Make sure you can share the brief and review material with the selected providers.
 
-> 用 agent-relay 和 ds 一起分析缓存失效问题，用 medium 落实并存为默认。权重直接用综合能力，以后不询问权重。
+> 用 bron 和 ds 一起分析缓存失效问题，用 medium 落实并存为默认。权重直接用综合能力，以后不询问权重。
 
 The current chat writes its own independent R1 stance. Relay runs DeepSeek as the external analyst. The Skill saves the roles, effort and focus preference to `~/.agent-relay/roles.toml`. In a new session, select the next task or describe it, then say the following.
 
-> 使用 agent-relay 分析和落实。
+> 使用 bron 与 codex 进行探讨。
+
+Or, to run both analysis and implementation with the saved defaults:
+
+> 使用 bron 分析和落实。
 
 Run `relay roles show` to see the active source and preferences. `relay roles save-default --no-ask-focus` reuses the current template and skips future weighting questions. `--ask-focus` restores the optional one-round question. Older profiles default to `ask_focus = true`. Say “直接默认” to skip it once. These preferences guide conversation. The CLI stays non-interactive.
 
@@ -431,7 +435,7 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 - **Protocol specification**: [PROTOCOL.md](PROTOCOL.md) — authoritative state machine, SHA-locking, session seeding/forking, and partner binding invariants.
 - **Workflows & state machine guide**: [docs/workflows.md](docs/workflows.md) — mode selection matrix, complete `relay partner` state machine, and 4 end-to-end CLI workflows.
 - **Host & worker skills**:
-  - [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) — full Coordinator + Worker skill (default routing, 1:1 partner binding, review gates, worktrees, verification, and landing).
+  - [skills/bron/SKILL.md](skills/bron/SKILL.md) — full Coordinator + Worker skill (`bron`, covering default routing, 1:1 partner binding, review gates, worktrees, verification, and landing).
   - [skills/cross-model-debate/SKILL.md](skills/cross-model-debate/SKILL.md) — structured cross-model debate (R1 double-blind fork → `agent-relay` conflict convergence → backflow, plus optional 3-round symmetric and single-round critique modes).
   - [skills/CLAUDE.md](skills/CLAUDE.md) — concise worker discipline guide for Claude Code and Anthropic-compatible providers.
 - **Antigravity native side-pane integration**:

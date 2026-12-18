@@ -6,7 +6,7 @@
 
 ## 1. Five Best-Fit Scenarios
 
-Paired with the default collaboration routing ([`skills/agent-relay/SKILL.md`](../../skills/agent-relay/SKILL.md)) and 1:1 long-lived partner binding (`relay partner`), `relay-panel` shines in five workflows:
+Paired with the default collaboration routing ([`skills/bron/SKILL.md`](../../skills/bron/SKILL.md)) and 1:1 long-lived partner binding (`relay partner`), `relay-panel` shines in five workflows:
 
 1. **Long-running continuous troubleshooting**: Track multi-turn debugging runs bound to a persistent partner (`--partner <owner_id>`), inspecting `session_origin` (`partner_resume`, `partner_fork`, `relay_new`), partner metadata, tool/command streams, and token counts in a pinned side tab.
 2. **R1 double-blind debate → `agent-relay` conflict convergence**: Once [cross-model-debate](../../skills/cross-model-debate/SKILL.md) finishes blind R1 and moves disputed propositions onto a read-only `agent-relay` board (`--worker-session <r1_peer_sid>`), follow incremental evidence exchanges and jump straight to the reviewer conversation (`--agy-reviewer`).

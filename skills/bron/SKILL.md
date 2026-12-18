@@ -1,13 +1,13 @@
 ---
-name: agent-relay
-description: Use agent-relay for blind multi-model analysis and implementation, saved role defaults, or ordered worker/reviewer handoffs. Handles requests such as “用 agent-relay 和 ds 一起分析并落实” in Codex App or Claude Code.
+name: bron
+description: Use bron (agent-relay) for blind multi-model analysis and implementation, saved role defaults, or ordered worker/reviewer handoffs. Handles requests such as “使用 bron 与 codex 进行探讨”, “用 bron 和 ds 一起分析并落实”, or “使用 bron 分析和落实” in Codex App or Claude Code.
 ---
 
-# `agent-relay` — Coordinator & Worker Skill
+# `bron` (`agent-relay`) — Coordinator & Worker Skill
 
 ## Conversational Quick-Start & Default Profile
 
-For an interactive request such as “使用 agent-relay 分析和落实”, follow these steps. A dispatched worker or reviewer stays on its assigned gate and never starts a new panel.
+For an interactive request such as “使用 bron 与 codex 进行探讨” or “使用 bron 分析和落实”, follow these steps. A dispatched worker or reviewer stays on its assigned gate and never starts a new panel.
 
 1. Run `relay roles show` first. Read the source, roles, `default_focus` and `ask_focus`. Omit `--profile` to reuse the user's saved template at `~/.agent-relay/roles.toml`. Resolve example paths relative to the real Skill directory, two levels up.
 2. Map `ds` / `deepseek` to `deepseek:deepseek-reasoner`, `kimi` to `kimi:kimi-k2-thinking` and `glm` to `glm:glm-4.7`. Map `med` / `medium` and `high` to the requested effort. For “用 medium 落实” use `--override execution.worker=::medium` to preserve the worker model.
