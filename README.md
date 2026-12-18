@@ -61,6 +61,53 @@ relay demo
 
 `relay demo` spins up a temporary local Git repo and exercises the full loop offline in ~2 seconds: parallel `inherit` + `worktree` helpers, soft-steering, `READY_FOR_REVIEW` → `REVISE` → v2 delivery, `--verify-policy ask` approval + out-of-lock execution, SHA-locked `ACCEPT`, and `relay land --clean`.
 
+### Try Codex and DeepSeek together
+
+Start in this checkout with a signed-in Codex CLI and a clean Git repository you can use for a trial. The example sends the brief and potentially workspace information to both providers. Use material approved for sharing. Model calls can incur charges.
+
+```bash
+export PATH="$PWD/bin:$PATH"
+read -rsp "DeepSeek API key: " DEEPSEEK_API_KEY && export DEEPSEEK_API_KEY
+printf '\n'
+PROFILE=configs/codex-deepseek.example.toml
+relay providers check --profile configs/codex-deepseek.example.toml
+```
+
+Check that Codex is available and the DeepSeek key shows `SET`. With no Claude Code CLI, the challenger uses built-in HTTP. To force HTTP on a machine with Claude Code, add `--override analysis.challenger=deepseek_api:deepseek-reasoner` to initialization. The example uses the profile's 55/45 weights. Add `--focus overall` for benchmark-based weights.
+
+```bash
+REPO=/path/to/your/test-repo
+PANEL=$(relay panel init --profile "$PROFILE" --repo "$REPO" \
+  --brief "Add a short example to the README and check the formatting." \
+  --verify-cmd "git diff --check HEAD^ HEAD" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["panel_id"])')
+relay panel run-r1 "$PANEL"
+relay panel arbitrate "$PANEL"
+```
+
+Inspect the decision. For `r2_challenge_required`, run `relay panel challenge-r2 "$PANEL"`. For `escalate_to_user`, review both proposals before using `relay panel resolve-escalation`. Continue only at `ready_to_lock`.
+
+```bash
+relay panel lock-spec "$PANEL"
+relay pipeline execute "$PANEL" --relay-bin "$PWD/bin/relay"
+relay serve
+```
+
+Open the printed one-time URL. You can also start the dashboard in a second terminal during execution. For verification approval, use the run UUID with `relay serve --run UUID`.
+
+**Choose one execution mode before launching.** The example's `separate_session` default gives the worker its own slot and supports a separate `relay pipeline review "$PANEL"`. For a bound Codex partner, we recommend `in_session_subagent` to keep the lead's context and audit delegated work. Supply `--owner workspace-alpha` at panel initialization and use the matching idle lead slot. Replace the execute line above with the following command.
+
+```bash
+relay pipeline execute "$PANEL" --relay-bin "$PWD/bin/relay" \
+  --override execution.worker.dispatch_mode=in_session_subagent \
+  --override execution.worker.partner_slot=analysis.lead \
+  --override execution.worker.delegate_model=gpt-5-codex \
+  --override execution.worker.delegate_effort=medium
+relay pipeline audit-delegation "$PANEL"
+```
+
+For a new panel, omit those overrides to switch back to the example's separate worker. Avoid launching the same locked panel twice.
+
 ### Install Skills (3-Line Cheat Sheet)
 
 Symlink (or `cp -r`) `skills/agent-relay` and `skills/cross-model-debate` into your host CLI's skills folder:
@@ -118,7 +165,7 @@ Use the current gate and delivery SHA from `relay show "$RUN"`. Omit `--sha` for
 
 ### Connect an MCP client
 
-`relay mcp` runs a local stdio server using only the Python standard library. Start with read-only access. From the repository root, choose the registration command for [Codex](https://developers.openai.com/codex/mcp/) or [Claude Code](https://code.claude.com/docs/en/mcp).
+`relay mcp` runs a local stdio server using only the Python standard library. The default role is `operator`. Writable sessions return a risk reminder in `initialize.instructions` asking clients to confirm whether to switch to `--readonly` or narrow the role and run. This message does not suspend writes. For observation, start with `--readonly`. From the repository root, choose the registration command for [Codex](https://developers.openai.com/codex/mcp/) or [Claude Code](https://code.claude.com/docs/en/mcp).
 
 ```bash
 codex mcp add relay -- "$PWD/bin/relay" mcp --readonly
@@ -141,6 +188,12 @@ For a client that accepts an `mcpServers` map, install `relay` on its PATH or re
 Ask the client to call `relay_list_runs`, then read `relay://runs/<UUID>/board`. To let a reviewer post on one board, replace `--readonly` with `--role reviewer --run <UUID>`. Use the ID from the list. Pass `--state-root <DIR>` to select the directory containing `runs/`, `partners/` and `panels/`.
 
 **Without restrictions the server grants operator access**, including verification, cancellation, panel writes and Git landing. Grant this only to a trusted client. A run binding limits scope but leaves the selected role's run permissions intact. See the [MCP contract](PROTOCOL.md#9-mcp-over-stdio) for roles, retries and trusted commands.
+
+### Action Required inbox
+
+`relay serve` opens a read-only overview. Click a run to inspect its gate, active attempt and sync status. User turns, unresolved steering IDs and failed syncs take priority over routine reviews, including failed sync after closure. Click a panel to see its next CLI command for R1, arbitration, escalation, locking or execution.
+
+`relay serve --run UUID` or `relay serve "$RUN"` limits the page to one writable run and hides panels. Append `--readonly` for inspection. Pause and Stop require a second click on the same run, revision, attempt and action. They stop dispatch. Use `relay cancel` for process termination. A delivered note still needs resolution. At a user acceptance gate, explicitly confirm a rejection or deferral, or waive an eligible note with a reason. Queued notes require delivery or cancellation.
 
 ### Local vs. Remote `relay serve`
 

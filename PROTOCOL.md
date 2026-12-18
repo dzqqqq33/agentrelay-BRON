@@ -20,6 +20,12 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
 | Delivery accepted | `reviewer` / `user`: `ACCEPT` (locks `accepted_sha` to reviewed delivery) | `closed` |
 | Human pause / terminate | `user`: `PAUSE` / `STOP` | `user` / `closed` |
 
+### Write retries and cancellation
+
+For post, steering, cancellation and verification operations, the run stores a SHA-256 digest of the operation and parameters serialized as sorted, compact UTF-8 JSON. While the receipt is retained, the same `request_id` and arguments replay the result before gate checks. Changed arguments return `IDEMPOTENCY_CONFLICT`. A pending receipt returns `REQUEST_IN_PROGRESS`. Inspect state before retrying. Completed receipts are bounded to 100 per run. MCP additionally scopes request IDs by tool and acting identity.
+
+The dashboard sends `expected_revision`, `expected_attempt_id` and a stable request ID to `/api/pause`. A changed gate or mismatched active attempt gives HTTP 409 before any transition. Web pause and stop control dispatch only. For process cancellation, scope queries distinguish `active`, `inactive` and `unknown`. A failed systemd query leaves termination unconfirmed. Inspect the reason and process identity before further action.
+
 ## 2. SHA-Locked Delivery, Verification & Landing
 
 1. `READY_FOR_REVIEW` creates an immutable Git checkpoint (`checkpoint_sha`) and records it on the delivery event.
@@ -28,7 +34,7 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
    - `auto`: runs pre-authorized `--verify-cmd` automatically in an isolated detached worktree with model API keys stripped. Clear `test_failed` outcomes on the current delivery trigger bounded automatic `REVISE`; `env_error`, `timeout`, or `unknown` escalate to `user`.
    - Stale SHA results are archived and can NEVER satisfy `ACCEPT` for a newer delivery.
 3. `ACCEPT` locks `workspace.accepted_sha` to the reviewed `READY_FOR_REVIEW` SHA (ignoring any manual checkpoints created later).
-4. `relay land` applies only the binary diff from `base_commit` to `accepted_sha`. A clean target branch at the base, or policy `off` without a command override, keeps the original Git path. `--dry-run` checks applicability without testing or landing.
+4. `relay land` applies only the binary diff from `base_commit` to `accepted_sha`. A clean target branch at the base, or policy `off` without a command override, uses the fast path. All Git landings take a nonblocking exclusive lock on the target worktree. The fast path records the expected parent and tree in `land_intent` before applying changes. It checks the staged tree or the actual HEAD, parent and tree after commit. Mismatches preserve the intent for manual inspection. `--dry-run` checks applicability without testing or landing.
 5. On a moved target, `auto` runs the configured command. For `ask`, review the target changes and explicitly pass `--approve-reverify`. Delivery approval or waiver grants no candidate permission, including during pipeline auto-land. `land --verify-cmd CMD` authorizes and overrides the candidate command under any policy. A human can explicitly waive with `--skip-reverify` and optionally `--skip-reverify-reason TEXT`. The waiver is recorded as `candidate_waived` in the runtime log.
 6. The CLI stages the patch in a temporary detached worktree at `target_head` and records the index tree before running the command outside the board lock. Commands use shell-style argument splitting without a shell, with model credentials and Git overrides stripped. Use trusted code and keep secrets out of commands and output. A worktree shares the Git repository and provides no process sandbox. The legacy Python API with caller-supplied state leaves lock ownership with the caller.
 7. Each `candidate_verifications` attempt records its ID, branch, target head, base and accepted commits, `candidate_tree_sha`, command, configuration digest, timeout, outcome, exit code and log path. Only a pass with unchanged tracked files, index and candidate HEAD qualifies. Generated untracked files are discarded. Failure leaves delivery verification and acceptance intact. Retry `land` for a fresh attempt after correcting the problem.
@@ -58,7 +64,7 @@ Queued notes count toward the unresolved total and cannot be waived. Send `REVIS
 - Only the main board worker (`depth=0`) may spawn helpers; helpers run at `RELAY_HELPER_DEPTH=1` and cannot spawn sub-helpers or post directly to the main board.
 - Helpers support `--workspace inherit` (read-only shared workspace) or `--workspace worktree` (isolated child worktree snapshotted from the parent worktree's current state).
 - The parent worker waits (`relay helper wait`), inspects diffs (`relay helper diff`), lands approved helper patches (`relay helper land`), runs integrated checks, and remains the single accountable author of `READY_FOR_REVIEW`.
-- Pausing/cancelling the parent run cascades to running helpers and blocks late helper landings.
+- Hard cancellation signals running helpers too. A logical pause blocks late helper landings without signalling processes.
 
 ## 5. Session Seeding & Native Forking Invariants
 
@@ -136,9 +142,13 @@ Queued notes count toward the unresolved total and cannot be waived. Send `REVIS
   - `inspect_stream` separates fatal errors (`turn.failed`, Claude `result.is_error == true`) from transient transport errors (e.g., Codex `Reconnecting... 3/5`): transient `error` events followed by `turn.completed` are recorded in `warnings` with `is_error = false`.
 - **Capability weighting & dynamic Lead (`relay weights`)**:
   - Supports 6 focus categories (`overall`, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`) and comma combinations.
-  - Scores are mapped via temperature Softmax projected onto the bounded simplex `[min_weight, max_weight]` (default `[0.15, 0.80]`, exact `sum == 1.0`). Unranked models are reported explicitly as `unranked` with a conservative fallback score; the highest-scoring analyst is dynamically elected `authority="lead"`.
+  - Temperature Softmax uses default bounds `[0.15, 0.80]`. For N analysts, if `N * min_weight > 1 + 1e-12`, the effective minimum becomes `1/N`. If `N * max_weight < 1 - 1e-12`, the effective maximum becomes `1/N`. A single entry gets weight 1.
+  - At the default floor, **N >= 7** forces an effectively uniform allocation. Weights round to four decimals and one entry absorbs the residual to keep the sum at 1. Seven equal scores yield one `0.1426` and six `0.1429`, so rounding can cross the effective floor. Lower the configured floor below `1/N` to retain score differences. Lead election uses effective scores first, then ranked status, final weight and declaration order. Unranked models receive a fallback score.
+- **Read-only HTTP transport (`openai_compat_http`)**:
+  - For analysis (R1/R2) and review, `deepseek`, `kimi` and `glm` select HTTP when the default Claude CLI is absent and a matching environment key is present. The result records `fallback_from=claude`. An explicit CLI override disables fallback. A started CLI failure never triggers an HTTP retry.
+  - Explicit `deepseek_api`, `kimi_api`, `glm_api` and `openai_compat` use stateless chat completions. Execution requires a tool CLI. HTTP sends the prompt, schema when supplied and at most 8 KiB of redacted workspace names. Redirects are disabled. The adapter uses the role timeout and a 2 MiB response cap. It extracts a JSON answer from `content`, then tries `reasoning_content`. Raw reasoning and authentication headers stay out of HTTP event records. HTTP R1 suggestions cannot supply a verification command.
 - **Tiered evidence-weighted arbitration & SHA-256 spec locking (`relay panel`)**:
-  - Blind R1 isolates CLI analysts in read-only forks (`mode="panel_r1"`) and validates strict JSON schemas.
+  - Blind R1 uses separate read-only CLI sessions or stateless HTTP requests and validates structured answers.
   - Pure subjective disagreement adopts the highest-weight camp / dynamic Lead immediately while preserving minority dissent and risks.
   - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` and non-empty `ref`, independently attested via `--checked-by` on the submitted file) from a dissenting camp triggers at most `max_challenge_rounds` (default `1`) targeted R2 verification; unresolved deadlocks escalate to `user`.
   - `lock-spec` embeds a canonical SHA-256 `spec_digest` into both `spec.json` and `spec.md`; `pipeline` verifies the digest before execution and review.

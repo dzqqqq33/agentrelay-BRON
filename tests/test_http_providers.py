@@ -127,3 +127,21 @@ def test_blind_panel_records_fallback(tmp_path, monkeypatch, offline):
     entry = panel.load_panel(tmp_path, pid)["r1_submissions"][rid]
     assert entry["transport"] == providers.HTTP_PROTOCOL and not entry["allow_verify_proposal"]
     assert str(tmp_path) not in offline.open.call_args.args[0].data.decode()
+
+
+@pytest.mark.parametrize("provider,key", [("deepseek", "DEEPSEEK_API_KEY"),
+                                           ("kimi", "MOONSHOT_API_KEY"), ("glm", "ZHIPU_API_KEY")])
+def test_missing_cli_prioritizes_http_hint(provider, key, tmp_path, capsys):
+    profile = (CONFIG / "codex-deepseek.example.toml").read_text()
+    path = tmp_path / "roles.toml"
+    path.write_text(profile.replace('provider = "deepseek"', f'provider = "{provider}"')
+                    .replace('provider = "codex"', f'provider = "{provider}"'))
+    assert cli.main(["providers", "check", "--profile", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 4
+    for line in lines:
+        if line.startswith("execution.worker"):
+            assert "Install the tool CLI" in line and "built-in HTTP" not in line
+        else:
+            assert f"Set {key}" in line and "built-in HTTP automatically" in line
+            assert "no Claude CLI required" in line and "or install Claude Code CLI" in line

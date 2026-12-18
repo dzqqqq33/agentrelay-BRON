@@ -1401,8 +1401,9 @@ def check_role(role):
     readonly = role.stage in ("analysis", "review") and role.role_id != "execution.worker"
     transport = spec["protocol"]
     fallback = None
-    if (readonly and role.provider in ("deepseek", "kimi", "glm") and not role.cmd
-            and exe == "claude" and not installed and has_key):
+    auto_http = (readonly and role.provider in ("deepseek", "kimi", "glm")
+                 and not role.cmd and exe == "claude" and not installed)
+    if auto_http and has_key:
         transport, fallback = HTTP_PROTOCOL, "claude"
     model = role.model or spec.get("default_model")
     advice = []
@@ -1417,9 +1418,12 @@ def check_role(role):
             _endpoint(spec)
         except ValueError:
             advice.append("Configure a valid HTTPS API base (OPENAI_BASE_URL for openai_compat).")
+    elif auto_http:
+        advice.append("Set " + " or ".join(keys) + " to use built-in HTTP automatically "
+                      "(no Claude CLI required), or install Claude Code CLI.")
     elif transport not in ("host", "manual") and not installed:
         advice.append("Install the tool CLI (Codex CLI or Claude Code), fix PATH or set the role cmd.")
-    if keys and not has_key:
+    if keys and not has_key and not auto_http:
         advice.append("Set " + " or ".join(keys) + " in the environment.")
     return dict(role_id=role.role_id, provider=role.provider, model=model, transport=transport,
                 fallback_from=fallback, cli="custom" if role.cmd else spec["cli"],
