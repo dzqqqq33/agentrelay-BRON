@@ -233,7 +233,7 @@ When a design or engineering decision involves **2 or more models** (e.g., Host 
    - `relay weights` projects benchmark scores through temperature Softmax clamped to `[0.15, 0.80]` (`sum == 1.0`), marks missing models `unranked` honestly, and assigns `authority="lead"` dynamically to the highest scorer.
 2. **Run blind R1 & tiered evidence-weighted arbitration**:
    ```bash
-   PANEL=$(relay panel init \
+   PANEL=$(relay panel init --json \
      --brief brief.md --repo /path/to/repo --owner "$OWNER_ID" \
      --profile configs/roles.example.toml --focus coding | \
      python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")

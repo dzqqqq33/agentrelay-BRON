@@ -76,6 +76,7 @@ relay daemon "$RUN" &
 relay tail "$RUN" -f
 
 # 3. Inspect delivery incrementally when next == reviewer
+# Read the summary first. Use --full to expand bodies or --json for scripts.
 relay show "$RUN" --after 1
 relay status "$RUN"
 
@@ -242,7 +243,7 @@ relay roles show --profile configs/roles.example.toml \
   --focus long_context
 
 # 2. Initialize panel with automatic benchmark weighting (recorded in panel.json)
-PANEL=$(relay panel init \
+PANEL=$(relay panel init --json \
   --brief "Design and implement incremental cache compaction with rollback safety." \
   --repo "$REPO" --owner "$OWNER" \
   --profile configs/roles.example.toml --focus coding \

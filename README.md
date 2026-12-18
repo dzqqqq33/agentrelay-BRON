@@ -61,6 +61,12 @@ relay demo
 
 `relay demo` spins up a temporary local Git repo and exercises the full loop offline in ~2 seconds: parallel `inherit` + `worktree` helpers, soft-steering, `READY_FOR_REVIEW` → `REVISE` → v2 delivery, `--verify-policy ask` approval + out-of-lock execution, SHA-locked `ACCEPT`, and `relay land --clean`.
 
+### Reading results and scripting
+
+`relay show "$RUN" --after 3` lists events after revision 3 and shows the current turn, active attempt, unresolved steering IDs and board path. Each event body defaults to 1,200 characters. Use `--max-body-chars N` to change the limit or `--full` to expand bodies. `--json` returns the original unabridged snapshot with the same event filter.
+
+Panel creation, R1 submission and collection, arbitration, R2, escalation resolution and spec locking now print concise summaries. Look for each analyst's position, risks, artifact paths and next command. Pipeline execution and review summarize the run, verdict and verification gate. **Scripts parsing these results must pass `--json`** to receive the original full object. This is a display change only. The full artifacts remain available on disk.
+
 ### Try Codex and DeepSeek together
 
 Start in this checkout with a signed-in Codex CLI and a clean Git repository you can use for a trial. The example sends the brief and potentially workspace information to both providers. Use material approved for sharing. Model calls can incur charges.
@@ -77,7 +83,7 @@ Check that Codex is available and the DeepSeek key shows `SET`. With no Claude C
 
 ```bash
 REPO=/path/to/your/test-repo
-PANEL=$(relay panel init --profile "$PROFILE" --repo "$REPO" \
+PANEL=$(relay panel init --json --profile "$PROFILE" --repo "$REPO" \
   --brief "Add a short example to the README and check the formatting." \
   --verify-cmd "git diff --check HEAD^ HEAD" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["panel_id"])')
@@ -279,7 +285,7 @@ relay roles show --profile configs/roles.example.toml \
   --focus long_context
 
 # 3. Run N>=2 blind R1 analysis -> tiered evidence-weighted arbitration -> SHA-256 locked spec
-PANEL=$(relay panel init \
+PANEL=$(relay panel init --json \
   --brief "Refactor scheduler retry loop and add regression coverage." \
   --repo /path/to/your/repo --owner workspace-alpha \
   --profile configs/roles.example.toml --focus coding \

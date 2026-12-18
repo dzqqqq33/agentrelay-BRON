@@ -98,7 +98,7 @@ relay partner list-forks [--owner "$OWNER_ID"] --json
 ## 3. Blackboard Protocol & Review Gate Discipline
 
 1. **Incremental reads & optimistic locking**:
-   - Read incrementally with `relay show "$RUN" --after <last_rev>` (or inspect `$RUN/state.json` / `$RUN/board.md`).
+   - Read incrementally with `relay show "$RUN" --after <last_rev>` and check the board path when an event is truncated. Use `--full` for complete bodies or `--max-body-chars N` to change the 1,200-character limit. Scripts parsing `show`, panel actions or pipeline execution and review must pass `--json`.
    - Every `relay post` MUST pass `--at <rev>` matching the latest event `seq` (and `--sha <checkpoint_sha>` when locking to a delivery). On `ConflictError` / `409`, re-read incremental events before retrying.
 2. **Strict role isolation**:
    - Act ONLY when `state.next` matches your role (except `user`, who may `PAUSE` / `STOP` any active board).

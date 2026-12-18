@@ -9,7 +9,37 @@ import subprocess
 import sys
 import time
 
-from . import __version__, checkpoint, config, demo, observe, panel, partner, pipeline, providers, roles, runtime, server, store, weights
+from . import __version__, checkpoint, config, demo, observe, panel, partner, pipeline, providers, roles, runtime, server, store, summaries, weights
+
+
+def _body_limit(value):
+    limit = int(value)
+    if limit < 0:
+        raise argparse.ArgumentTypeError("Expected a non-negative character count")
+    return limit
+
+
+def add_show_options(parser):
+    parser.add_argument("--json", dest="as_json", action="store_true", help="full JSON snapshot for scripts")
+    parser.add_argument("--full", action="store_true", help="display complete event bodies")
+    parser.add_argument("--max-body-chars", type=_body_limit, default=1200, help="characters per event (default 1200)")
+
+
+def format_show(run, state, view, args):
+    path = run.resolve() / "board.md"
+    active = ", ".join(a["attempt_id"] for a in store.active_attempts(state))
+    notes = ", ".join(item["id"] for item in store.unresolved_steering(state))
+    lines = [f"Run: {run.name}", f"Next: {state['next']}  Revision: {view['revision']}",
+             f"Active Attempt: {active or '-'}", f"Unresolved Steering: {notes or '-'}",
+             f"Board Path: {path}"]
+    for event in view["events"]:
+        body = event["body"]
+        if not args.full and len(body) > args.max_body_chars:
+            body = body[:args.max_body_chars] + f"...(truncated; full in {path})"
+        sha = event.get("checkpoint_sha")
+        lines.append(f"#{event['seq']} {event['actor']} {event['kind']}" + (f" {sha}" if sha else ""))
+        lines.append(body)
+    return "\n".join(lines)
 
 
 def _wait_gate(run: Path, after: int, timeout: int) -> None:
@@ -92,7 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tail.add_argument("-n", type=int, default=15)
 
     # show / post / wait / daemon
-    p_show = sub.add_parser("show", help="show JSON state snapshot")
+    p_show = sub.add_parser("show", help="summarize a run and its events")
+    add_show_options(p_show)
     p_show.add_argument("run", type=Path)
     p_show.add_argument("--after", type=int, default=0)
 
@@ -500,6 +531,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_demo = sub.add_parser("demo", help="run zero-API-key offline end-to-end demo")
     p_demo.add_argument("--keep", action="store_true", help="keep temporary demo repo/run directory after finish")
+    for command in (p_ninit, p_nrun, p_nsub, p_narb, p_nr2, p_nres, p_nlock, p_xexec, p_xrev):
+        command.add_argument("--json", dest="as_json", action="store_true", help="print the full JSON result")
     return parser
 
 
@@ -761,7 +794,8 @@ def main(argv: list[str] | None = None) -> int:
                 b = store.board(st)
                 if not (args.run / "board.md").exists() or (args.run / "board.md").read_text(encoding="utf-8") != b:
                     store.atomic_write(args.run / "board.md", b)
-            print(json.dumps(store.snapshot(st, args.after), ensure_ascii=False))
+            view = store.snapshot(st, args.after)
+            print(json.dumps(view, ensure_ascii=False) if args.as_json else format_show(args.run, st, view, args))
             return 0
 
         if args.command == "post":
@@ -1182,7 +1216,10 @@ def main(argv: list[str] | None = None) -> int:
                 res = panel.panel_status(sroot, args.panel_id)
             else:
                 raise ValueError(f"Unknown panel subcommand: {args.nop}")
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            if args.as_json or args.nop in ("status", "show"):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(summaries.panel_summary(sroot, args.nop, res, args.state_root))
             if args.nop == "init":
                 _mark_output(res.get("weight_recommendation"), notify=True)
             return 0
@@ -1230,7 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
                 res = pipeline.pipeline_status(sroot, args.panel_id, relay_bin=args.relay_bin)
             else:
                 raise ValueError(f"Unknown pipeline subcommand: {args.xop}")
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            if args.xop in ("execute", "review") and not args.as_json:
+                print(summaries.pipeline_summary(res, args.state_root))
+            else:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "serve":
