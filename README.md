@@ -132,3 +132,7 @@ Review the startup warning before giving a client write access.
 | Understand review gates, retries and recovery | [Protocol](docs/PROTOCOL.md) |
 | Choose models, roles and benchmarks | [Example profiles](configs/) |
 | Diagnose setup or landing issues | [Troubleshooting](docs/reference.md#troubleshooting) |
+
+## Contributors
+
+Built by [@dzqqqq33](https://github.com/dzqqqq33) in collaboration with **OpenAI Codex** and **Google Gemini**.
