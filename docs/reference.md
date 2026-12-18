@@ -5,27 +5,6 @@
 Run examples from the checkout root. Use `relay --help` to list commands and
 `relay <command> [subcommand] --help` for flags, defaults and accepted values.
 
-> Lightweight, file-backed, Git-worktree relay protocol for cooperating local CLI coding agents — with 1:1 long-lived partner session binding, native session forking, depth-1 cross-vendor subagent helpers, permission-gated verification, non-interrupting soft-steering, and a zero-token web UI.
-
-**Python core has zero third-party runtime dependencies** (pure stdlib, Python 3.10+). **Observability consumes zero LLM tokens.**
-
----
-
-## Why `agent-relay`?
-
-Most multi-agent frameworks force you into a database, cloud platform, or single-vendor desktop shell. `agent-relay` takes the Unix route for developers who already use local CLI coding agents (**Codex CLI**, **Claude Code**, **DeepSeek**, **GLM**, **Kimi**, **Gemini CLI**, or custom CLIs):
-
-1. **Single-source-of-truth file board (`state.json` + `board.md`)**: `flock` + atomic write + optimistic `--at <rev>` locking. Any agent can crash or exit and humans can inspect or take over cleanly from the terminal.
-2. **1:1 long-lived partner binding & native session forking (`relay partner`, `--partner`, `--worker-session`, `--fork-session`)**: Bind each host conversation/workspace to one persistent partner session with busy/idle protection across active workers AND open review gates, automatic fork isolation for side-tracks and double-blind debates, backflow summaries into the next idle resume, and lazy cross-session handoffs.
-3. **SHA-locked Git worktree isolation & crash-safe landing**: Every `READY_FOR_REVIEW` captures an immutable checkpoint SHA; `ACCEPT` and `relay land` strictly lock onto that exact reviewed SHA (immune to stray manual checkpoints or post-commit sync crashes).
-4. **Depth-1 cross-vendor subagent helpers (`relay helper`)**: A lead worker can spawn parallel read-only (`inherit`) or write-isolated (`worktree`) helpers using **any provider/model** (e.g., Codex delegating tests to DeepSeek/GLM/Kimi for speedup and code-style diversity), wait without burning LLM turns, preview diffs, and cleanly land helper patches into its own worktree before delivering once to the reviewer.
-5. **Permission-gated verification (`--verify-policy off | ask | auto`)**: Runs deterministic tests (`pytest`, `ruff`, `tsc`) **outside the board lock** in a detached temp worktree on the locked delivery SHA with all model API keys stripped. Stale SHA results can never satisfy `ACCEPT` for a newer delivery.
-6. **Non-interrupting soft-steering (`relay steer`)**: Queue guidance while the worker runs. Acceptance requires evidence for the current delivery or an explicit reviewer/user decision on every delivered note.
-7. **Zero-token standalone Web UI (`relay serve`)**: Pure-stdlib loopback server sharing a vendor-agnostic HTML/CSS/JS dashboard (plus an optional Antigravity side-pane plugin under `integrations/antigravity/`).
-8. **Modular roles, benchmark capability weighting & decoupled pipeline (`relay roles / weights / panel / pipeline`)**: Declarative `roles.toml` with CLI `--override` hot-swaps, 6-category benchmark Softmax weighting (`overall` default, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`) with dynamic Lead election, N≥2 blind analysis with tiered evidence-weighted arbitration, SHA-256 locked specs, and dual execution modes (`separate_session` with automated read-only CLI reviewer or `in_session_subagent` with rollout-backed delegation audit).
-
----
-
 ## When to Use `agent-relay`
 
 | Scenario | Recommended Mode | Why |
@@ -40,46 +19,10 @@ See [docs/workflows.md](../docs/workflows.md) for the complete routing guide, pa
 
 ---
 
-## Install as a Skill (Codex App / Claude Code)
+## Conversation and saved profiles
 
-For a first install, copy this repository's HTTPS URL from **Code** on GitHub. Run the block in Bash with Git and Python 3.10+ available. It links the checkout so a later update also updates the Skill. Existing installations are left in place.
-
-```bash
-read -rp "GitHub clone URL: " RELAY_URL
-git clone "$RELAY_URL" agent-relay && (
-  cd agent-relay || exit 1
-  mkdir -p "$HOME/.local/bin" "$HOME/.codex/skills" "$HOME/.claude/skills"
-  if [ ! -e "$HOME/.local/bin/relay" ]; then
-    ln -s "$PWD/bin/relay" "$HOME/.local/bin/relay"
-  fi
-  for skills in "$HOME/.codex/skills" "$HOME/.claude/skills"; do
-    if [ ! -e "$skills/bron" ]; then
-      ln -s "$PWD/skills/bron" "$skills/bron"
-    fi
-  done
-)
-export PATH="$HOME/.local/bin:$PATH"
-read -rsp "DeepSeek API key: " DEEPSEEK_API_KEY && export DEEPSEEK_API_KEY
-printf '\n'
-relay roles show
-relay providers check --profile agent-relay/configs/codex-deepseek.example.toml
-```
-
-If your Codex version uses [the user Skill directory](https://learn.chatgpt.com/docs/build-skills) at `~/.agents/skills`, use that directory in place of `~/.codex/skills`. [Claude Code personal Skills](https://code.claude.com/docs/en/skills) use `~/.claude/skills`. Start a new session with access to the same PATH and environment. A desktop app launched separately may need its own environment setup. Keep credentials out of prompts, Git and profiles.
-
-### Try it in conversation
-
-Open the target project. The example uses a signed-in Codex CLI for the worker and reviewer. With only Claude Code installed, also request Claude Code for those two roles. Make sure you can share the brief and review material with the selected providers.
-
-> 用 bron 和 ds 一起分析缓存失效问题，用 medium 落实并存为默认。权重直接用综合能力，以后不询问权重。
-
-The current chat writes its own independent R1 stance. Relay runs DeepSeek as the external analyst. The Skill saves the roles, effort and focus preference to `~/.agent-relay/roles.toml`. In a new session, select the next task or describe it, then say the following.
-
-> 使用 bron 与 codex 进行探讨。
-
-Or, to run both analysis and implementation with the saved defaults:
-
-> 使用 bron 分析和落实。
+See [Skill installation](../README.md#install-as-a-skill-30s) and [conversation examples](../README.md#use-in-conversation).
+The Codex + DeepSeek example uses Codex CLI for execution and review. With only Claude Code installed, select Claude Code for both roles.
 
 Run `relay roles show` to see the active source and preferences. `relay roles save-default --no-ask-focus` reuses the current template and skips future weighting questions. `--ask-focus` restores the optional one-round question. Older profiles default to `ask_focus = true`. Say “直接默认” to skip it once. These preferences guide conversation. The CLI stays non-interactive.
 
@@ -97,22 +40,11 @@ Use `--output PATH` for a separate TOML file, then `relay roles show --profile P
 
 ---
 
-## 30-Second Quickstart (Zero API Keys & Zero Environment Setup)
+## CLI installation
 
-`agent-relay` requires **only Python 3.10+ (pure stdlib)** — whether you use a virtualenv, `pip`, `pipx`, `uv`, or no package manager at all is completely up to you.
+Use the [checkout launcher](../README.md#documentation--zero-key-demo) for a zero-install trial.
 
-### Option 1: Zero-Install Direct Run (Fastest — no `venv` or `pip` needed)
-
-```bash
-./bin/relay demo
-
-# Optional: expose `relay` globally on your PATH (symlink-safe on Linux & macOS)
-mkdir -p ~/.local/bin && ln -s "$(pwd)/bin/relay" ~/.local/bin/relay
-```
-
-`./bin/relay` automatically propagates `PYTHONPATH` to worker and helper subprocesses, so `python3 -m agent_relay.cli ...` works inside sub-agents even without `pip install`.
-
-### Option 2: Optional Package Install (if you prefer `pip` / `venv` / `pipx` / `uv`)
+### Optional package install
 
 ```bash
 pip install -e .
@@ -238,7 +170,7 @@ relay status "$RUN"
 ```
 
 Check the result before acceptance. A waiver requires a reason. See
-[verification and landing](../PROTOCOL.md#2-sha-locked-delivery-verification--landing)
+[verification and landing](PROTOCOL.md#2-sha-locked-delivery-verification--landing)
 for changed targets, interrupted checks and recovery.
 
 ### Recording steering decisions
@@ -253,7 +185,7 @@ printf '%s\n' 'Reviewed tests and scope.' | relay post "$RUN" --as reviewer --at
   --steer-disposition '{"id":"st-2","disposition":"confirmed","reason":"Approved separate API review"}'
 ```
 
-Use the current gate and delivery SHA from `relay show "$RUN"`. Omit `--sha` for non-Git runs. See [the steering protocol](../PROTOCOL.md#3-non-interrupting-soft-steering) for waivers, cancellations and reminders.
+Use the current gate and delivery SHA from `relay show "$RUN"`. Omit `--sha` for non-Git runs. See [the steering protocol](PROTOCOL.md#3-non-interrupting-soft-steering) for waivers, cancellations and reminders.
 
 ### Connect an MCP client
 
@@ -279,47 +211,13 @@ For a client that accepts an `mcpServers` map, install `relay` on its PATH or re
 
 Ask the client to call `relay_list_runs`, then read `relay://runs/<UUID>/board`. To let a reviewer post on one board, replace `--readonly` with `--role reviewer --run <UUID>`. Use the ID from the list. Pass `--state-root <DIR>` to select the directory containing `runs/`, `partners/` and `panels/`.
 
-**Without restrictions the server grants operator access**, including verification, cancellation, panel writes and Git landing. Grant this only to a trusted client. A run binding limits scope but leaves the selected role's run permissions intact. See the [MCP contract](../PROTOCOL.md#9-mcp-over-stdio) for roles, retries and trusted commands.
+**Without restrictions the server grants operator access**, including verification, cancellation, panel writes and Git landing. Grant this only to a trusted client. A run binding limits scope but leaves the selected role's run permissions intact. See the [MCP contract](PROTOCOL.md#9-mcp-over-stdio) for roles, retries and trusted commands.
 
 ### Tool arguments
 
-All 23 tools are available to an unbound operator. The live `inputSchema` defines required fields, types, bounds and enums. Unknown fields are rejected.
-
-| Read tool | Inputs and purpose |
-| --- | --- |
-| `relay_list_runs` | Set `include_all` to include closed runs. |
-| `relay_get_status` | `run_id` and optional `tail` for event previews (0–100, default 10). For paged JSON text set `detail` to `events`, `steering` or `verifications`. |
-| `relay_get_diff` | `run_id` and `mode` of `full`, `incremental` or `review` for the delivery checkpoint. The default is `full`. Follow `next_cursor` while `truncated` and verify `checkpoint_sha` on every page. |
-| `relay_list_panels`, `relay_get_panel` | List panels or inspect one by `panel_id`. |
-| `relay_partner_show`, `relay_partner_backflow_list` | Supply `owner_id` and optionally `slot`. Show supports `all_slots`. |
-| `relay_weights_categories`, `relay_weights_recommend` | Inspect capability categories or request weights for `models` and `focus`. |
-
-Run writes take `run_id`. Read status first to obtain the current revision, delivery SHA and verification identifiers.
-
-| Write tool | Inputs and effect |
-| --- | --- |
-| `relay_post` | Supply `actor`, `at`, `kind` and `body`. Use `expected_sha` to pin review, `red` to escalate a worker request and `steer_dispositions` for the objects in [steering decisions](#recording-steering-decisions). The server binds each decision to its delivery. |
-| `relay_steer`, `relay_steer_clear` | Queue `body` with optional `resume` and `expected_revision`, or cancel pending notes by `target` (ID or `all`). |
-| `relay_cancel` | Use `action` of `PAUSE` (default) or `STOP` and an optional `reason`. Copy the active `attempt_id` to `expected_attempt_id`. Inspect each termination result, especially `unknown`. |
-| `relay_verify_approve`, `relay_verify_waive` | Supply `verify_id` and matching `sha`. A waiver requires a `reason`. |
-| `relay_verify_run` | Supply `verify_id` and optionally `sha`. Only a queued verification can start. Check `executed` and `status` to distinguish a skipped call from a passed or failed check. |
-| `relay_land` | Use `dry_run` to check applicability, `commit_msg` to commit, `clean` to remove the workspace after landing. See the candidate controls below. |
-| `relay_partner_backflow_resolve`, `relay_partner_backflow_requeue` | Supply `owner_id`, `note_id`, `batch_id`, `actor` and optional `slot`. Resolve with `disposition` and `evidence` or `reason`, optionally `resolved_run` and `resolved_sha`. Requeue with `reason` and optional `delivered_run` and `attempt`. |
-| `relay_panel_init` | Supply inline `brief` text and a `repo` inside the state root. Optional inputs include `panel_id`, `owner_id`, `focus`, `approach_options` and `default_approach_id`. File-like brief text is literal. |
-| `relay_panel_submit_r1` | Supply `panel_id`, `role_id` and a structured R1 `payload`. MCP submissions retain `proposed_verify_cmd` as evidence only. Arbitration excludes these proposals when selecting a command for the pipeline. |
-| `relay_panel_arbitrate`, `relay_panel_lock_spec` | Supply `panel_id`. Arbitration leaves challenges for explicit follow-up. Only a ready panel can lock. Neither tool launches analysts. |
-
-### Execution and retries
-
-Use a stable `request_id` for retries of the same post, steer, clear, cancel or verification operation. Changed parameters return `IDEMPOTENCY_CONFLICT`. The cache separates tools and acting identities. Use a new key for a new intent. A client timeout can leave a verification or landing in progress. Query status before retrying and inspect any interrupted publication as described in [landing and recovery](../PROTOCOL.md#2-sha-locked-delivery-verification--landing).
-
-Status detail and diff pages accept `cursor` and `max_bytes` (4–65536, default 12288). Concatenate text before parsing. A changed file invalidates the cursor. The per-session redacted cache expires after 60 seconds and holds up to 16 entries or 32 MiB. Use `structuredContent` for data and inspect error fields `code`, `field`, `current_revision`, `retryable` and `next_action`.
-
-For a moved target, choose either `approve_reverify` or the exact registered `verify_cmd`. Recovery, synchronization retries and skipping revalidation require the local CLI. Inspect an interrupted verification and its process before approving a new attempt.
-
-Treat local state, registered workspaces and commands as trusted. A registered Git workspace may be outside the state root. A detached Git worktree shares repository data and provides no process sandbox. Output is bounded and redacted. Keep credentials out of board text, patches, briefs and test output because these can reach the connected client.
-
-See the [stdio protocol](../PROTOCOL.md#9-mcp-over-stdio) for permissions and resources.
+See the [23 MCP tools and argument tables](PROTOCOL.md#tool-arguments) and
+[execution and retries](PROTOCOL.md#execution-and-retries) for request IDs,
+pagination, timeouts and recovery.
 
 ### Action Required inbox
 
@@ -391,7 +289,7 @@ relay partner backflow list workspace-alpha
 relay partner backflow resolve workspace-alpha bf-1 adopted --batch "$BATCH" --actor reviewer --evidence "Cache regression test passes"
 ```
 
-For `deferred` or `dismissed`, supply `--reason`. To retry an unresolved delivery after inspecting an uncertain attempt, use `relay partner backflow requeue workspace-alpha bf-1 --batch "$BATCH" --actor reviewer --reason "Confirmed no worker started"`. A new delivery retains the note ID and gets a new batch. See [partner binding](../PROTOCOL.md#6-11-partner-binding-invariants-relay-partner) for automatic failure recovery.
+For `deferred` or `dismissed`, supply `--reason`. To retry an unresolved delivery after inspecting an uncertain attempt, use `relay partner backflow requeue workspace-alpha bf-1 --batch "$BATCH" --actor reviewer --reason "Confirmed no worker started"`. A new delivery retains the note ID and gets a new batch. See [partner binding](PROTOCOL.md#6-11-partner-binding-invariants-relay-partner) for automatic failure recovery.
 
 ---
 
@@ -489,7 +387,7 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 | Liveness detection | 3-state (`alive` / `exited` / `unknown`) | 3-state via `ps` / `os.kill(pid, 0)` |
 
 - **Default sandbox**: `workspace-write` (never `danger-full-access` unless you explicitly pass `--sandbox danger`).
-- **Landing after the target moves**. `relay land "$RUN"` retests the accepted patch on the current branch tip under `auto`. With `ask`, inspect the new tip and add `--approve-reverify`. Use `--verify-cmd "pytest -q"` to authorize a different command or enable testing under `off`. A failed check blocks landing. Find the attempt and log path in `state.json` under `candidate_verifications`. Emergency human overrides use `--skip-reverify --skip-reverify-reason "reason"`. Verified commits use a Git ref transaction and bypass commit hooks and ordinary signing. See [landing and recovery](../PROTOCOL.md#2-sha-locked-delivery-verification--landing).
+- **Landing after the target moves**. `relay land "$RUN"` retests the accepted patch on the current branch tip under `auto`. With `ask`, inspect the new tip and add `--approve-reverify`. Use `--verify-cmd "pytest -q"` to authorize a different command or enable testing under `off`. A failed check blocks landing. Find the attempt and log path in `state.json` under `candidate_verifications`. Emergency human overrides use `--skip-reverify --skip-reverify-reason "reason"`. Verified commits use a Git ref transaction and bypass commit hooks and ordinary signing. See [landing and recovery](PROTOCOL.md#2-sha-locked-delivery-verification--landing).
 - **`--verify-policy auto` caution**: Only use `auto` on trusted local repositories; for untrusted code, use `ask` (inspect diff first) or `off`.
 - **`relay serve` security**: Loopback `127.0.0.1` only, strict `Host` & same-origin `Origin` checks, one-time bootstrap URL exchanged for an in-memory `X-Relay-Token`, `409 Conflict` on stale gate/SHA edits, and `request_id` idempotency.
 - **Interactive session safety**: Never point `--worker-session` or provider `--resume` at an interactive IDE/terminal session the user is actively chatting in.
@@ -509,12 +407,11 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 
 ## Documentation & Skills Navigation
 
-- **Protocol specification**: [PROTOCOL.md](../PROTOCOL.md) — authoritative state machine, SHA-locking, session seeding/forking, and partner binding invariants.
+- **Protocol specification**: [PROTOCOL.md](PROTOCOL.md) — authoritative state machine, SHA-locking, session seeding/forking, and partner binding invariants.
 - **Workflows & state machine guide**: [docs/workflows.md](../docs/workflows.md) — mode selection matrix, complete `relay partner` state machine, and 4 end-to-end CLI workflows.
 - **Host & worker skills**:
   - [skills/bron/SKILL.md](../skills/bron/SKILL.md) — full Coordinator + Worker skill (`bron`, covering default routing, 1:1 partner binding, review gates, worktrees, verification, and landing).
   - [skills/cross-model-debate/SKILL.md](../skills/cross-model-debate/SKILL.md) — structured cross-model debate (R1 double-blind fork → `agent-relay` conflict convergence → backflow, plus optional 3-round symmetric and single-round critique modes).
-  - [skills/CLAUDE.md](../skills/CLAUDE.md) — concise worker discipline guide for Claude Code and Anthropic-compatible providers.
 - **Antigravity native side-pane integration**:
   - [integrations/antigravity/README.md](../integrations/antigravity/README.md) — setup, best-fit scenarios, plugin boundaries, env vars, and `--agy-reviewer` / `--notify-cmd` wiring.
   - [integrations/antigravity/skills/relay-panel/SKILL.md](../integrations/antigravity/skills/relay-panel/SKILL.md) — Antigravity host skill for opening the zero-token `relay-panel` side pane.

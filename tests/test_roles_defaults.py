@@ -149,3 +149,15 @@ def test_host_blind_submission_and_saved_focus(tmp_path, monkeypatch):
     panel.run_r1(tmp_path, pid)
     assert calls == ["deepseek"]
     assert panel.arbitrate(tmp_path, pid)["lead_role_id"] == "analysis.lead"
+
+
+def test_antigravity_host_and_codex_dispatch():
+    profile = roles.load_profile(CONFIG / "antigravity-codex.example.toml")
+    assert profile.lead_analyst.provider == "host"
+    assert profile.lead_analyst.model.startswith("gemini-")
+    assert profile.analysts[1].provider == "codex"
+    assert profile.executor.dispatch_mode == "separate_session"
+    bound = profile.apply_overrides(["execution.worker.dispatch_mode=in_session_subagent"])
+    assert bound.executor.dispatch_mode == "in_session_subagent"
+    assert bound.executor.partner_slot != bound.lead_analyst.partner_slot
+    assert bound.executor.delegate_effort == "medium"

@@ -29,6 +29,7 @@
     pollVersion: 0,
     polling: false,
     panelId: '',
+    inbox: null,
     draftAnchor: null, // { runId, revision, sha } pinned when user begins typing reply
     timer: null,
   };
@@ -195,7 +196,36 @@
     renderDetail();
   }
 
+  function visibleRun(run) {
+    return state.includeAll || run.next !== 'closed' || run.workspace?.sync_status === 'failed';
+  }
+
+  function showRuns(runs) {
+    state.runs = runs.filter(visibleRun);
+    if (!state.runs.some(r => r.id === state.selectedId)) selectRun(state.runs[0]?.id || '');
+    renderRunSelect();
+    renderOverlaps();
+    updateTabTitle();
+    if (state.inbox) renderInbox(state.inbox);
+  }
+
+  const terminalPanels = new Set(['launch_failed', 'failed', 'completed', 'accepted', 'landed',
+    'archived', 'closed', 'cancelled', 'stopped']);
+
   function renderInbox(data) {
+    if (!state.includeAll) {
+      const ids = new Set(state.runs.map(r => r.id));
+      const visible = item => ids.has(item.id) && (item.next !== 'closed' || item.sync_status === 'failed');
+      data = {
+        human: data.human.filter(visible),
+        review: data.review.filter(visible),
+        panels: data.panels.filter(p => {
+          const id = p.run_id || p.run_path?.split('/').filter(Boolean).pop();
+          return !terminalPanels.has(p.status) && (p.status !== 'spec_locked' || !id || ids.has(id));
+        }),
+      };
+    }
+    if (!data.panels.some(p => p.panel_id === state.panelId)) state.panelId = '';
     const groups = [['human', 'Human decision'], ['review', 'Review'], ['panels', 'Advance panel']];
     const count = groups.reduce((n, [key]) => n + data[key].length, 0);
     $('inbox').classList.remove('hidden');
@@ -538,14 +568,8 @@
       if (version !== state.pollVersion) return;
       if (data.ok && !data.unchanged) {
         state.runsEtag = data.etag;
-        state.runs = data.runs || [];
         state.overlaps = data.overlaps || [];
-        if (!state.selectedId || !state.runs.some((x) => x.id === state.selectedId)) {
-          selectRun(state.boundRunId || state.runs[0]?.id || '');
-        }
-        renderRunSelect();
-        renderOverlaps();
-        updateTabTitle();
+        showRuns(data.runs || []);
       }
       if (state.selectedId) {
         const reqId = state.selectedId;
@@ -560,9 +584,14 @@
         }
         // Verify selected run did not change while response was in flight
         if (ddata.ok && !ddata.unchanged && reqId === state.selectedId) {
-          state.detailEtag = ddata.etag;
-          state.detail = ddata.run;
-          renderDetail();
+          if (visibleRun(ddata.run)) {
+            state.detailEtag = ddata.etag;
+            state.detail = ddata.run;
+            renderDetail();
+          } else {
+            state.runsEtag = '';
+            showRuns(state.runs.filter(r => r.id !== reqId));
+          }
         }
       } else {
         state.detail = null;
@@ -572,6 +601,7 @@
         const inbox = await (await apiFetch('/api/inbox')).json();
         if (version !== state.pollVersion) return;
         if (!inbox.ok) throw new Error('Inbox unavailable');
+        state.inbox = inbox;
         renderInbox(inbox);
       }
       $('mode-badge').textContent = `● 2s live · ${state.writable ? 'writable' : 'read-only'}`;
@@ -592,6 +622,7 @@
   };
   $('chk-all').onchange = (e) => {
     state.includeAll = e.target.checked;
+    showRuns(state.runs);
     state.runsEtag = '';
     pollNow(true);
   };

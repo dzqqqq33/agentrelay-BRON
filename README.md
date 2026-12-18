@@ -1,7 +1,9 @@
-# bron · agent-relay
+# bron · Cross-model debate & delivery
 
-Give two coding agents the same brief, compare their independent proposals,
-and land the reviewed change from an isolated Git worktree.
+Put **OpenAI Codex, DeepSeek, Kimi, Claude or Gemini** on opposite sides
+of the same question. Models from different vendors form independent views
+before seeing each other's answers. They challenge assumptions with evidence,
+then a worker implements the agreed plan in an isolated Git worktree.
 
 [![CI](https://github.com/dzqqqq33/agentrelay-BRON/actions/workflows/ci.yml/badge.svg)](https://github.com/dzqqqq33/agentrelay-BRON/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/downloads/)
@@ -9,22 +11,28 @@ and land the reviewed change from an isolated Git worktree.
 ![Zero runtime dependencies](https://img.shields.io/badge/runtime_deps-0-00897B)
 
 ```text
-             +--> Host analysis ----+
-Your brief --|                      +--> Weighted decision --> Locked spec
-             +--> Peer analysis ----+                             |
-                                                                  v
-   Land <----- Verify & review <----- Checkpoint SHA <----- Git worktree
-                     |
-                     +--> Inbox when a decision needs you
+              +--> Codex    --+
+Same brief ---|               +--> Compare evidence --> Resolve disputes
+              +--> DeepSeek --+                               |
+                                                              v
+   Land <--- Verify & review <--- Checkpoint SHA <--- Worktree + locked spec
 ```
 
 **bron** is the conversational Skill. **relay** is the local command it runs.
 Try the [offline demo](#documentation--zero-key-demo) before connecting a model.
 
+## Pick a starting point
+
+| Goal | Who does what | Start here |
+| --- | --- | --- |
+| Debate only | Two models assess a proposal independently. You decide disputed points. | [Cross-model debate](skills/cross-model-debate/SKILL.md) |
+| Analyze and deliver | Codex App or Claude Code hosts the discussion with DeepSeek. Codex CLI implements and reviews. | [bron](skills/bron/SKILL.md) · [DeepSeek profile](configs/codex-deepseek.example.toml) |
+| Work in Antigravity (AGY IDE) | Gemini leads, Codex challenges and implements. Watch the native side pane at zero model-token cost. | [Gemini + Codex profile](configs/antigravity-codex.example.toml) · [Side pane setup](integrations/antigravity/README.md) |
+
 ## Install as a Skill (30s)
 
 Start with Git, Python 3.10+ and Bash on Linux or macOS.
-This links the CLI and Skill to one checkout for Codex App and Claude Code.
+This links the CLI and both Skills to one checkout for Codex App and Claude Code.
 
 ```bash
 git clone https://github.com/dzqqqq33/agentrelay-BRON.git && (
@@ -32,9 +40,11 @@ git clone https://github.com/dzqqqq33/agentrelay-BRON.git && (
   mkdir -p "$HOME/.local/bin" "$HOME/.codex/skills" "$HOME/.claude/skills"
   ln -s "$PWD/bin/relay" "$HOME/.local/bin/relay"
   for dir in "$HOME/.codex/skills" "$HOME/.claude/skills"; do
-    if [ ! -e "$dir/bron" ]; then
-      ln -s "$PWD/skills/bron" "$dir/bron"
-    fi
+    for skill in bron cross-model-debate; do
+      if [ ! -e "$dir/$skill" ]; then
+        ln -s "$PWD/skills/$skill" "$dir/$skill"
+      fi
+    done
   done
 )
 export PATH="$HOME/.local/bin:$PATH"
@@ -46,6 +56,10 @@ that directory for `~/.codex/skills`. Start a new session with the same
 `PATH` and provider credentials. Desktop apps may need these set separately.
 
 ## Use in Conversation
+
+**Debate only** · Ask for the strongest evidence on each side.
+
+> 用 cross-model-debate 让 Claude 和 Codex 独立判断重试是否会导致重复扣款。列出分歧和验证方法，先不改代码。
 
 For a DeepSeek peer, set `DEEPSEEK_API_KEY` in the host environment.
 Keep the key out of chat, profiles and Git.
@@ -62,7 +76,7 @@ The current session writes its own analysis before reading the peer's.
 With focus prompts disabled, bron uses the saved focus automatically.
 Inspect the template anytime with `relay roles show`.
 
-[Conversation recipes and profile settings →](docs/reference.md#try-it-in-conversation)
+[Conversation recipes and profile settings →](docs/reference.md#conversation-and-saved-profiles)
 
 ## Why bron (agent-relay)?
 
@@ -114,7 +128,7 @@ Review the startup warning before giving a client write access.
 | --- | --- |
 | See how the host coordinates a peer | [bron Skill](skills/bron/SKILL.md) |
 | Walk through a task from brief to merge | [Workflows](docs/workflows.md) |
-| Look up CLI commands and all 23 MCP tools | [Reference](docs/reference.md) |
-| Understand review gates, retries and recovery | [Protocol](PROTOCOL.md) |
+| Look up commands and tool arguments | [CLI reference](docs/reference.md) · [23 MCP tools](docs/PROTOCOL.md#tool-arguments) |
+| Understand review gates, retries and recovery | [Protocol](docs/PROTOCOL.md) |
 | Choose models, roles and benchmarks | [Example profiles](configs/) |
 | Diagnose setup or landing issues | [Troubleshooting](docs/reference.md#troubleshooting) |

@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
-test('pause confirmation is scoped to run, action, attempt and revision, including late polls', async () => {
+function dashboard(fetch) {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
@@ -16,6 +16,18 @@ test('pause confirmation is scoped to run, action, attempt and revision, includi
   }
   const document = { documentElement: element('root'), getElementById: element,
     createElement: element, querySelectorAll: () => [] };
+  const script = readFileSync(new URL('../src/agent_relay/web/app.js', import.meta.url), 'utf8');
+  const sandbox = {
+    document, window: {sidecar: {fetch}}, crypto: {randomUUID}, URLSearchParams,
+    setInterval() {}, setTimeout() {}, clearTimeout() {}, getComputedStyle: () => ({color:'rgb(0,0,0)'}),
+    MutationObserver: class { observe() {} },
+  };
+  vm.runInNewContext(script.replace('  (async () => {\n    if (await bootstrapAuth())',
+    '  globalThis.ui = { state, pollNow };\n  (async () => {\n    if (await bootstrapAuth())'), sandbox);
+  return { element, ...sandbox.ui };
+}
+
+test('pause confirmation is scoped to run, action, attempt and revision, including late polls', async () => {
   const runs = [{id: 'one'}, {id: 'two'}];
   const posts = [];
   let current = { revision: 1, attempt_id: 'first', next: 'worker' };
@@ -34,12 +46,7 @@ test('pause confirmation is scoped to run, action, attempt and revision, includi
     if (posts.length === 1) throw new Error('Lost receipt');
     return response({});
   }
-  const script = readFileSync(new URL('../src/agent_relay/web/app.js', import.meta.url), 'utf8');
-  vm.runInNewContext(script, {
-    document, window: {sidecar: {fetch}}, crypto: {randomUUID}, URLSearchParams,
-    setInterval() {}, setTimeout() {}, clearTimeout() {}, getComputedStyle: () => ({color:'rgb(0,0,0)'}),
-    MutationObserver: class { observe() {} },
-  });
+  const { element } = dashboard(fetch);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick();
   const pause = element('btn-pause').onclick;
@@ -72,4 +79,49 @@ test('pause confirmation is scoped to run, action, attempt and revision, includi
   assert.equal(posts[0].id, 'two');
   assert.equal(posts[0].expected_revision, 2);
   assert.equal(posts[0].expected_attempt_id, 'second');
+});
+
+test('active view clears closed runs and stale panel commands but keeps failed sync', async () => {
+  const old = {id: 'old', next: 'closed', workspace: {lifecycle: 'accepted'}};
+  const live = {id: 'live', next: 'reviewer'};
+  const failed = {id: 'failed', next: 'closed', workspace: {sync_status: 'failed'}};
+  let runs = [old, live, failed];
+  const panels = [
+    ...['launch_failed', 'failed', 'completed', 'landed', 'archived'].map(status => ({status, panel_id: 'end-' + status})),
+    {panel_id: 'past', status: 'spec_locked', run_id: 'old', command: 'old command'},
+    {panel_id: 'current', status: 'spec_locked', run_path: '/runs/live'},
+    {panel_id: 'pending', status: 'spec_locked'},
+  ];
+  const {element, state, pollNow} = dashboard(async url => ({ok: true, json: async () => {
+    if (url.startsWith('/api/runs?')) return {ok: true, runs};
+    if (url === '/api/inbox') return {ok: true, review: [], panels,
+      human: [old, failed].map(r => ({...r, sync_status: r.workspace.sync_status,
+        reasons: ['steering'], unresolved_steering_ids: []}))};
+    return {ok: true, run: runs.find(r => r.id === state.selectedId)};
+  }}));
+  await new Promise(resolve => setImmediate(resolve));
+  state.standalone = true;
+  const toggle = checked => element('chk-all').onchange({target: {checked}});
+  toggle(true);
+  element('run-select').onchange({target: {value: 'old'}});
+  state.panelId = 'past';
+  await pollNow(true);
+  assert.equal(state.detail.id, 'old');
+  assert.equal(element('panel-command').textContent, 'old command');
+  state.confirmAction = {action: 'STOP'};
+  toggle(false);
+  await pollNow(true);
+  assert.equal(state.detail.id, 'live');
+  assert.equal(state.confirmAction, null);
+  assert.equal(element('panel-command').textContent, '');
+  assert.doesNotMatch(element('run-select').innerHTML, /old/);
+  assert.match(element('run-select').innerHTML, /failed/);
+  assert.doesNotMatch(element('inbox-list').innerHTML, /past|end-|old/);
+  assert.match(element('inbox-list').innerHTML, /failed.*current.*pending/s);
+  runs = [old];
+  await pollNow(true);
+  assert.equal(state.selectedId, '');
+  assert.equal(state.detail, null);
+  assert.match(element('run-select').innerHTML, /No runs/);
+  assert.doesNotMatch(element('inbox-list').innerHTML, /data-panel="current"|failed/);
 });

@@ -1,0 +1,57 @@
+# Antigravity hosts the Gemini lead. Submit its independent R1 with panel submit-r1.
+# Only the challenger is launched by panel run-r1. Sign in to the Codex CLI first.
+name = "antigravity-codex"
+
+[benchmarks]
+# Set false to reuse default_focus without a question in the Skill.
+ask_focus = true
+default_focus = "overall"
+
+[arbitration]
+mode = "evidence_weighted"
+
+[execution_backend]
+kind = "agent_relay"
+verify_policy = "ask"
+sandbox = "workspace-write"
+
+[[analysts]]
+role_id = "analysis.lead"
+provider = "host"
+model = "gemini-2.5-pro"
+weight = 0.55
+authority = "lead"
+partner_slot = "analysis.lead"
+
+[[analysts]]
+role_id = "analysis.challenger"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+weight = 0.45
+authority = "challenger"
+partner_slot = "analysis.challenger"
+
+# To delegate inside a bound Codex worker session, pass this to panel init
+# --override execution.worker.dispatch_mode=in_session_subagent
+# Keep the Codex slot separate from the interactive Gemini lead.
+[executor]
+role_id = "execution.worker"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "medium"
+dispatch_mode = "separate_session"
+delegate_model = "gpt-5-codex"
+delegate_effort = "medium"
+authority = "executor"
+sandbox = "workspace-write"
+partner_slot = "execution.worker"
+timeout_sec = 1200
+
+[reviewer]
+role_id = "review.lead"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+authority = "reviewer"
+partner_slot = "review.lead"

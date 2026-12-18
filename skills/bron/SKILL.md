@@ -35,7 +35,7 @@ relay panel arbitrate "$PANEL"
 
 Set `FOCUS` from step 3. Before submission write your independent stance to a temporary `HOST_R1` JSON file outside the target repo. Include `approach_id` (normally `primary_plan`), `stance_summary`, lists for `recommended_plan`, `files_to_change`, `invariants`, `risks` and `evidence`, a `proposed_verify_cmd` string and numeric `confidence` in [0, 1]. Keep claims unverified pending independent checks. Never include the host stance in the peer brief. Adapt `--roles` to the actual external IDs. Handle R2 or escalation before locking. At `ready_to_lock` run `relay panel lock-spec "$PANEL"`. When implementation is requested, continue with `relay pipeline execute "$PANEL"` and review the resulting gate.
 
-Authoritative protocol specification: [PROTOCOL.md](../../PROTOCOL.md). End-to-end workflow recipes & state machine: [docs/workflows.md](../../docs/workflows.md).
+Authoritative protocol specification: [PROTOCOL.md](../../docs/PROTOCOL.md). End-to-end workflow recipes & state machine: [docs/workflows.md](../../docs/workflows.md).
 
 Use `agent-relay` whenever heterogeneous local CLI agents (Codex CLI, Claude Code, DeepSeek, GLM, Kimi, Gemini CLI, or custom CLIs) cooperate on the same task with explicit turn ownership, evidence-backed review gates, or isolated Git worktrees.
 
@@ -165,6 +165,12 @@ printf '%s\n' 'LGTM on locked SHA; edge cases covered.' | \
 ```
 
 ---
+
+### Worker checklist for Claude Code and compatible CLIs
+
+- On each gate, read the latest revision, partner context and steering. Only act when `next=worker`. Address each delivered note by ID with evidence. Use `NEED_DECISION` for ambiguity, add `--red` for scope, security or budget changes, and report failed commands with `BLOCKED` when stuck.
+- Edit only the detached `workspace.worktree_path` or the registered file scope. Keep credentials and binaries out. On a failed verification, inspect its log first and rerun targeted checks after fixing the cause.
+- Only the lead may start helpers under the configured policy. Helpers cannot post to the board or delegate further. Wait, inspect each patch, integrate approved edits and test the combined result. Post once as worker at the revision you read, then exit.
 
 ## 4. Worktree Isolation, Verification, Helpers & Landing
 

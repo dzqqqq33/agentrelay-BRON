@@ -4,6 +4,56 @@
 
 ---
 
+## Quick start with Gemini and Codex
+
+In Antigravity (AGY IDE), use the current Gemini chat as the lead and a signed-in
+Codex CLI as the independent challenger. The [example profile](../../configs/antigravity-codex.example.toml)
+labels the host model for weighting. Match it to your session if needed.
+Follow [installation and enablement](#3-installation--enablement-in-antigravity)
+to link the plugin, enable **Agent Relay** and pin the native side pane.
+
+From the checkout root, set `REPO` to the target Git checkout. Use the same
+`RELAY_HOME` in the terminal and IDE. The following creates a panel without
+changing your default profile.
+
+```bash
+PROFILE="$PWD/configs/antigravity-codex.example.toml"
+./bin/relay providers check --profile "$PROFILE"
+PANEL=$(./bin/relay panel init --json --profile "$PROFILE" --repo "$REPO" \
+  --brief "Prevent duplicate submissions on retry and add a regression test" \
+  --override analysis.lead.authority=lead --override analysis.challenger.authority=challenger \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["panel_id"])')
+```
+
+Have Gemini prepare its own [R1 JSON](../../skills/bron/SKILL.md#conversational-quick-start--default-profile)
+in a temporary file and set `HOST_R1` to its path. Keep that answer out of the peer brief.
+
+```bash
+./bin/relay panel submit-r1 "$PANEL" --role analysis.lead --file "$HOST_R1"
+./bin/relay panel run-r1 "$PANEL" --roles analysis.challenger
+./bin/relay panel arbitrate "$PANEL"
+```
+
+Resolve challenges or escalations first. At `ready_to_lock`, proceed when
+implementation is authorized.
+
+```bash
+./bin/relay panel lock-spec "$PANEL"
+./bin/relay pipeline execute "$PANEL" --relay-bin "$PWD/bin/relay"
+```
+
+Select the new execution run in the side pane to follow events, review diffs
+and see pending decisions. Monitoring uses no model tokens. Model calls still
+use the selected providers. Uncheck **Include closed** for active runs and
+sync failures.
+
+The default `separate_session` starts an independent Codex worker.
+For a bound Codex worker, supply `--owner "$OWNER_ID"` and
+`--override execution.worker.dispatch_mode=in_session_subagent` at panel
+creation. Codex can then delegate to a medium-effort helper inside its own
+session. The interactive Gemini host keeps its separate identity.
+Check delegation with `./bin/relay pipeline audit-delegation "$PANEL"`.
+
 ## 1. Five Best-Fit Scenarios
 
 Paired with the default collaboration routing ([`skills/bron/SKILL.md`](../../skills/bron/SKILL.md)) and 1:1 long-lived partner binding (`relay partner`), `relay-panel` shines in five workflows:
