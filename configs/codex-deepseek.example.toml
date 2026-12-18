@@ -1,0 +1,53 @@
+# Blind R1, then evidence-weighted arbitration. Supply DEEPSEEK_API_KEY in the environment.
+# Use deepseek_api for HTTP even when Claude Code is installed.
+name = "codex-deepseek"
+
+[benchmarks]
+default_focus = "overall"
+
+[arbitration]
+mode = "evidence_weighted"
+
+[execution_backend]
+kind = "agent_relay"
+verify_policy = "ask"
+sandbox = "workspace-write"
+
+[[analysts]]
+role_id = "analysis.lead"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+weight = 0.55
+authority = "lead"
+partner_slot = "analysis.lead"
+
+[[analysts]]
+role_id = "analysis.challenger"
+provider = "deepseek"
+model = "deepseek-reasoner"
+weight = 0.45
+authority = "challenger"
+partner_slot = "analysis.challenger"
+
+# With a bound Codex lead session, append these options to panel init:
+# --override execution.worker.dispatch_mode=in_session_subagent --override execution.worker.partner_slot=analysis.lead --override execution.worker.delegate_model=gpt-5-codex --override execution.worker.delegate_effort=medium
+# Or use Claude Code and DEEPSEEK_API_KEY with --override execution.worker=deepseek:deepseek-chat
+[executor]
+role_id = "execution.worker"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "medium"
+dispatch_mode = "separate_session"
+authority = "executor"
+sandbox = "workspace-write"
+partner_slot = "execution.worker"
+timeout_sec = 1200
+
+[reviewer]
+role_id = "review.lead"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+authority = "reviewer"
+partner_slot = "review.lead"

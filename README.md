@@ -256,7 +256,30 @@ relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.
 
 ## Provider & Chinese Model Support Matrix
 
-Run `relay providers` to inspect active profiles (customizable via `~/.agent-relay/providers.toml`; see [configs/providers.example.toml](configs/providers.example.toml)). Secrets are injected **only** into the target child process environment and never persisted to `state.json`, `argv`, or logs.
+Run `relay providers` to inspect active profiles (customizable via `~/.agent-relay/providers.toml`; see [configs/providers.example.toml](configs/providers.example.toml)). Keep secrets in the environment. Relay saves role settings with the panel.
+
+```sh
+relay providers check --profile configs/codex-deepseek.example.toml
+relay providers check --profile configs/multi-model-kimi.example.toml --json
+relay weights check --force
+```
+
+The offline check shows CLI availability, key presence and transport per role. It cannot validate account access or model availability. Change the model in the profile to match your account. The weights check uses the local snapshot and normally reminds once per day when stale.
+
+For blind R1, challenges and review, `deepseek`, `kimi` and `glm` use Claude Code when installed. If the default CLI is absent and the matching key is set, Relay switches to stateless HTTP and records `transport=openai_compat_http` and `fallback_from=claude`. A failed CLI invocation never triggers a second request. Execution requires a tool CLI. See the [Codex and DeepSeek profile](configs/codex-deepseek.example.toml) for session delegation and the [Kimi profile](configs/multi-model-kimi.example.toml) for a DeepSeek worker.
+
+**Data sharing.** HTTP sends the role prompt (which can include the brief, evidence and review diff) and up to 8 KiB of redacted top-level workspace names to the selected endpoint. Use only with approved material. HTTP roles have no tools, session resume or fork. For source-dependent analysis include the necessary excerpts in the brief or use a local CLI.
+
+| Explicit HTTP provider | API base | Key environment |
+| --- | --- | --- |
+| `deepseek_api` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
+| `kimi_api` | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` or `KIMI_API_KEY` |
+| `glm_api` | `https://open.bigmodel.cn/api/paas/v4` | `ZHIPU_API_KEY` |
+| `openai_compat` | `OPENAI_BASE_URL` including any version prefix | `OPENAI_API_KEY` |
+
+The adapter posts to `/chat/completions`. For `openai_compat`, set a role model or `OPENAI_MODEL`. HTTPS is required outside loopback.
+
+### CLI transports
 
 | Provider | CLI / Protocol | Key Env Var | Resume | Fork | Status (2026-12-11) |
 | --- | --- | --- | --- | --- | --- |

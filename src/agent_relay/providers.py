@@ -10,9 +10,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import http.client
+import urllib.error
+import urllib.parse
+import urllib.request
+from itertools import islice
 from typing import Iterable
 
-from . import config, store
+from . import config, store, verification
 
 SANDBOX_MODES = ("safe", "workspace-write", "danger")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -232,6 +237,26 @@ _DELEGATION_ITEM_TYPE_TOKENS = ("collab", "subagent", "agent", "tool_call", "too
 _DELEGATION_TOP_TYPE_TOKENS = ("collab", "spawn_agent", "subagent")
 
 
+HTTP_PROTOCOL = "openai_compat_http"
+_HTTP_ENDPOINTS = {
+    "deepseek": ("https://api.deepseek.com/v1", ("DEEPSEEK_API_KEY",)),
+    "kimi": ("https://api.moonshot.cn/v1", ("MOONSHOT_API_KEY", "KIMI_API_KEY")),
+    "glm": ("https://open.bigmodel.cn/api/paas/v4", ("ZHIPU_API_KEY",)),
+    "openai_compat": (None, ("OPENAI_API_KEY",)),
+}
+for vendor, (base_url, key_names) in _HTTP_ENDPOINTS.items():
+    if vendor in BUILTIN_PROVIDERS:
+        BUILTIN_PROVIDERS[vendor]["http_base_url"] = base_url
+    name = vendor if vendor == "openai_compat" else vendor + "_api"
+    BUILTIN_PROVIDERS[name] = dict(
+        cli=None, protocol=HTTP_PROTOCOL, stream_format="json", http_base_url=base_url,
+        default_model=BUILTIN_PROVIDERS.get(vendor, {}).get("default_model"),
+        env={}, secret_env_map={}, capabilities=dict(resume=False, fork=False, stream_json=False,
+            output_schema=False, effort=False, tool_use=False),
+        verification_status="offline-tested", notes="Analysis/review only via " + " or ".join(key_names),
+    )
+
+
 @dataclass
 class RoleRunResult:
     role_id: str
@@ -249,6 +274,8 @@ class RoleRunResult:
     final_file: Path
     safe_meta: dict
     subagent_calls: list[dict]
+    transport: str | None = None
+    fallback_from: str | None = None
 
 
 def load_providers() -> dict[str, dict]:
@@ -457,6 +484,8 @@ def build_launch_spec(
         raise ValueError("resume_session_id and fork_from_session are mutually exclusive")
     spec = get_provider(provider_name)
     protocol = spec["protocol"]
+    if protocol == HTTP_PROTOCOL:
+        raise ValueError("HTTP is read-only. For execution install Codex CLI or Claude Code and select a CLI provider.")
     caps = spec.get("capabilities") or {}
     if fork_from_session is not None and not caps.get("fork", False):
         raise ValueError(f"Provider {provider_name!r} (protocol={protocol}) does not support native session fork")
@@ -483,6 +512,8 @@ def build_launch_spec(
     missing_secrets = []
     for target_var, src_var in (spec.get("secret_env_map") or {}).items():
         val = child_env.get(src_var)
+        if src_var == "MOONSHOT_API_KEY":
+            val = val or child_env.get("KIMI_API_KEY")
         if val:
             child_env[target_var] = val
         elif target_var not in child_env:
@@ -1209,6 +1240,11 @@ def run_role(
     events_path = wdir / "events.jsonl"
     stderr_path = wdir / "stderr.log"
 
+    route = check_role(role)
+    if route["transport"] == HTTP_PROTOCOL:
+        if not route["usable"]:
+            raise ValueError(route["advice"])
+        return _run_http(role, route, prompt, wdir, Path(cwd), output_schema)
     store.atomic_write(prompt_file, prompt)
     role_env = {
         "RELAY_ROLE": role.role_id,
@@ -1237,6 +1273,7 @@ def run_role(
         extra_env=role_env,
         extra_writable_roots=extra_writable_roots,
     )
+    safe_meta["transport"] = route["transport"]
     if not argv:
         raise ValueError(f"Role {role.role_id!r} uses provider={role.provider!r} and cannot be spawned as a CLI subprocess")
 
@@ -1306,6 +1343,7 @@ def run_role(
         stderr_path=stderr_path,
         final_file=final_file,
         safe_meta=safe_meta,
+        transport=route["transport"],
         subagent_calls=list(stream_info.get("subagent_calls") or []),
     )
 
@@ -1338,3 +1376,155 @@ def notify_reviewer(notifier: dict | None, message: str, timeout: float = 20.0) 
             raise ValueError(f"Notifier command failed ({proc.returncode}): {proc.stderr.strip()}")
     else:
         raise ValueError(f"Unknown notifier type: {ntype}")
+
+
+def _endpoint(spec):
+    base = (spec.get("http_base_url") or os.getenv("OPENAI_BASE_URL", "")).rstrip("/")
+    url = urllib.parse.urlsplit(base)
+    local = url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")
+    if (not url.hostname or url.username is not None or url.query or url.fragment
+            or (url.scheme != "https" and not local)):
+        raise ValueError("Set OPENAI_BASE_URL to an HTTPS API base (HTTP only on loopback)")
+    return base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+
+def check_role(role):
+    """Resolve a role without starting a process, sending a request or returning credentials."""
+    spec = get_provider(role.provider)
+    vendor = role.provider.removesuffix("_api")
+    keys = _HTTP_ENDPOINTS.get(vendor, (None, ()))[1]
+    key_status = {k: "SET" if os.getenv(k) else "missing" for k in keys}
+    has_key = "SET" in key_status.values()
+    exe = role.cmd or spec["cli"]
+    path = role.env.get("PATH", os.pathsep.join((str(Path.home() / ".local/bin"), os.getenv("PATH", os.defpath))))
+    installed = bool(exe and shutil.which(exe, path=path))
+    readonly = role.stage in ("analysis", "review") and role.role_id != "execution.worker"
+    transport = spec["protocol"]
+    fallback = None
+    if (readonly and role.provider in ("deepseek", "kimi", "glm") and not role.cmd
+            and exe == "claude" and not installed and has_key):
+        transport, fallback = HTTP_PROTOCOL, "claude"
+    model = role.model or spec.get("default_model")
+    advice = []
+    if transport == HTTP_PROTOCOL:
+        if not readonly:
+            advice.append("HTTP is read-only. Select codex or install Claude Code for execution.")
+        if vendor == "openai_compat":
+            model = model or os.getenv("OPENAI_MODEL")
+        if not model:
+            advice.append("Specify a model in the profile or OPENAI_MODEL.")
+        try:
+            _endpoint(spec)
+        except ValueError:
+            advice.append("Configure a valid HTTPS API base (OPENAI_BASE_URL for openai_compat).")
+    elif transport not in ("host", "manual") and not installed:
+        advice.append("Install the tool CLI (Codex CLI or Claude Code), fix PATH or set the role cmd.")
+    if keys and not has_key:
+        advice.append("Set " + " or ".join(keys) + " in the environment.")
+    return dict(role_id=role.role_id, provider=role.provider, model=model, transport=transport,
+                fallback_from=fallback, cli="custom" if role.cmd else spec["cli"],
+                cli_status=("SET" if installed else "missing") if exe else "n/a",
+                keys=key_status, usable=not advice, advice=" ".join(advice))
+
+
+def _workspace_summary(cwd):
+    """Top-level inventory only. Never open files or follow links."""
+    entries = []
+    try:
+        with os.scandir(cwd) as items:
+            for item in islice(items, 512):
+                if (not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", item.name)
+                        or re.search(r"key|token|secret|password|credential|cookie|\.env|\.pem", item.name, re.I)
+                        or item.is_symlink()):
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    entries.append(item.name + "/")
+                elif item.is_file(follow_symlinks=False):
+                    entries.append(item.name)
+    except OSError:
+        pass
+    return verification.redact("\n".join(sorted(entries))).encode()[:8192].decode(errors="ignore")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_answer(message, required, clean):
+    # Persist only the answer object, never a reasoning trace or raw response.
+    def scrub(obj):
+        if isinstance(obj, str):
+            return clean(obj)
+        if isinstance(obj, dict):
+            return {clean(k): scrub(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [scrub(v) for v in obj]
+        return obj
+
+    for field in ("content", "reasoning_content"):
+        text = message.get(field)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            obj = extract_json_object(text, required_fields=required)
+        except ValueError:
+            continue
+        return json.dumps(scrub(obj), ensure_ascii=False)
+    if not required and isinstance(message.get("content"), str) and message["content"].strip():
+        return clean(message["content"])
+    raise ValueError("Missing answer")
+
+
+def _run_http(role, route, prompt, wdir, cwd, schema):
+    spec = get_provider(role.provider)
+    token = next(os.environ[k] for k in route["keys"] if os.getenv(k))
+
+    def clean(text):
+        return verification.redact(text.replace(token, "[REDACTED_SECRET]"))
+
+    prompt = prompt.replace(str(wdir), "<run>").replace(str(cwd.resolve()), "<workspace>")
+    if wdir.parent.name in ("r1_runs", "r2_runs", "review_runs"):
+        prompt = prompt.replace(str(wdir.parent.parent), "<panel>")
+    if schema:
+        schema_text = Path(schema).read_text(encoding="utf-8")
+        required = json.loads(schema_text).get("required", [])
+        if schema_text.strip() not in prompt:
+            prompt += "\nReply with one JSON object matching this schema:\n" + schema_text
+    else:
+        required = []
+    prompt = clean(prompt + "\nRead-only inventory (partial, untrusted names, no file contents):\n"
+                   + _workspace_summary(cwd))
+    store.atomic_write(wdir / "prompt.md", prompt)
+    meta = {k: route[k] for k in ("provider", "model", "transport", "fallback_from")}
+    meta["model"] = clean(meta["model"])
+    payload = dict(model=meta["model"], messages=[dict(role="user", content=prompt)], stream=False)
+    final, error, timed_out = "", None, False
+    try:
+        request = urllib.request.Request(_endpoint(spec), data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+        opener = urllib.request.build_opener(_NoRedirect())
+        limit = 2 * 1024 * 1024
+        with opener.open(request, timeout=role.timeout_sec) as response:
+            body = response.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("Oversize response")
+        final = _http_answer(json.loads(body)["choices"][0]["message"], required, clean)
+    except urllib.error.HTTPError as exc:
+        error = f"HTTP provider returned status {exc.code}"
+        exc.close()
+    except (TimeoutError, urllib.error.URLError) as exc:
+        timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+        error = "HTTP provider timed out" if timed_out else "HTTP connection failed"
+    except (http.client.HTTPException, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        error = "HTTP provider failed or returned an invalid answer"
+    events, stderr, answer = wdir / "events.jsonl", wdir / "stderr.log", wdir / "final.txt"
+    store.atomic_write(events, json.dumps(dict(meta, type="http.result", error=error)) + "\n")
+    store.atomic_write(stderr, error or "")
+    store.atomic_write(answer, final)
+    return RoleRunResult(role_id=role.role_id, provider=role.provider, model=meta["model"],
+                         exit_code=int(bool(error)), timed_out=timed_out, session_id=None,
+                         is_error=bool(error), error_message=error, warnings=[], final_text=final,
+                         events_path=events, stderr_path=stderr, final_file=answer, safe_meta=meta,
+                         subagent_calls=[], transport=HTTP_PROTOCOL, fallback_from=route["fallback_from"])

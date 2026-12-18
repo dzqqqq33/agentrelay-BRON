@@ -655,6 +655,9 @@ def run_r1(
                 "role_id": rid,
                 "provider": analyst.provider,
                 "model": item["safe_meta"].get("model") or analyst.model,
+                "transport": item["safe_meta"].get("transport"),
+                "fallback_from": item["safe_meta"].get("fallback_from"),
+                "allow_verify_proposal": item["safe_meta"].get("transport") != providers.HTTP_PROTOCOL,
                 "effort": analyst.effort,
                 "weight": analyst.weight,
                 "normalized_weight": round(norm_weights[rid], 6),
@@ -681,6 +684,8 @@ def run_r1(
                 "role_id": rid,
                 "approach_id": results[rid]["payload"]["approach_id"],
                 "session_id": results[rid]["session_id"],
+                "transport": results[rid]["safe_meta"].get("transport"),
+                "fallback_from": results[rid]["safe_meta"].get("fallback_from"),
                 "partner_action": (results[rid]["partner_decision"] or {}).get("action"),
             }
             for rid in [a.role_id for a in targets if a.role_id in results]
@@ -1070,6 +1075,7 @@ def challenge_r2(
     prompt = arb.get("r2_challenge_prompt") or ""
 
     r2_session_id = None
+    r2_transport = {}
     if response_payload is not None or response_file is not None:
         if response_file is not None:
             raw_txt = Path(response_file).expanduser().read_text(encoding="utf-8")
@@ -1102,6 +1108,7 @@ def challenge_r2(
         if res.is_error:
             raise RuntimeError(f"R2 challenge on {target_role_id!r} failed: {res.error_message}")
         r2_session_id = res.session_id
+        r2_transport = {k: res.safe_meta.get(k) for k in ("transport", "fallback_from")}
         parsed = providers.extract_json_object(res.final_text, required_fields=R2_REQUIRED_FIELDS)
         r2_resp = validate_r2_payload(parsed)
 
@@ -1162,6 +1169,7 @@ def challenge_r2(
         "counter_evidence": r2_resp["counter_evidence"],
         "verified_counter_evidence_count": len(verified_counter),
         "session_id": r2_session_id,
+        **r2_transport,
     }
 
     r2_record = {
@@ -1169,6 +1177,7 @@ def challenge_r2(
         "created_at": store.timestamp(),
         "target_role_id": target_role_id,
         "session_id": r2_session_id,
+        **r2_transport,
         "prompt": prompt,
         "response": r2_resp,
         "verified_counter_evidence": verified_counter,

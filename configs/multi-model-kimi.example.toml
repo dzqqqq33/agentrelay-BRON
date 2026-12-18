@@ -1,0 +1,49 @@
+# Set MOONSHOT_API_KEY or KIMI_API_KEY for HTTP analysis and review.
+# Execution requires Claude Code and DEEPSEEK_API_KEY.
+name = "multi-model-kimi"
+
+[benchmarks]
+default_focus = "overall"
+
+[arbitration]
+mode = "evidence_weighted"
+
+[execution_backend]
+kind = "agent_relay"
+verify_policy = "ask"
+sandbox = "workspace-write"
+
+[[analysts]]
+role_id = "analysis.lead"
+provider = "codex"
+model = "gpt-5-codex"
+effort = "high"
+weight = 0.55
+authority = "lead"
+partner_slot = "analysis.lead"
+
+[[analysts]]
+role_id = "analysis.challenger"
+provider = "kimi_api"
+model = "kimi-k2-thinking"
+weight = 0.45
+authority = "challenger"
+partner_slot = "analysis.challenger"
+
+[executor]
+role_id = "execution.worker"
+provider = "deepseek"
+model = "deepseek-chat"
+effort = "medium"
+dispatch_mode = "separate_session"
+authority = "executor"
+sandbox = "workspace-write"
+partner_slot = "execution.worker"
+timeout_sec = 1200
+
+[reviewer]
+role_id = "review.lead"
+provider = "kimi_api"
+model = "kimi-k2-thinking"
+authority = "reviewer"
+partner_slot = "review.lead"

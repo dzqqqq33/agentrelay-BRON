@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # providers
     p_prov = sub.add_parser("providers", help="list built-in and configured providers and their verification status")
+    p_prov.add_argument("operation", nargs="?", choices=["check"])
+    p_prov.add_argument("--profile", type=Path)
     p_prov.add_argument("--json", dest="as_json", action="store_true")
 
     # ls / status / tail
@@ -531,6 +533,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "providers":
+            if args.operation == "check":
+                prof = roles.load_profile(args.profile)
+                rows = [providers.check_role(role) for role in (*prof.analysts, prof.executor, prof.reviewer)]
+                if args.as_json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=2))
+                else:
+                    for row in rows:
+                        keys = " ".join(f"{k}={v}" for k, v in row["keys"].items())
+                        print(f"{row['role_id']} {row['provider']} transport={row['transport']} "
+                              f"fallback_from={row['fallback_from'] or '-'} "
+                              f"cli={row['cli'] or '-'}:{row['cli_status']} {keys} {row['advice']}".rstrip())
+                return 0
             provs = providers.load_providers()
             if args.as_json:
                 print(json.dumps(provs, ensure_ascii=False, indent=2))
@@ -551,6 +565,8 @@ def main(argv: list[str] | None = None) -> int:
             extra_args = providers.validate_extra_args(args.worker_arg)
             w_prov = args.worker if args.worker in providers.load_providers() else "generic"
             w_spec = providers.get_provider(w_prov)
+            if w_spec["protocol"] == providers.HTTP_PROTOCOL:
+                raise ValueError("HTTP is read-only. Select a tool CLI worker such as codex or deepseek via Claude Code.")
             w_caps = w_spec.get("capabilities") or {}
             if args.worker_effort:
                 providers.translate_effort(w_prov, args.worker_effort)

@@ -1304,6 +1304,8 @@ def review_panel(
             "reviewer_role": reviewer.role_id,
             "reviewer_provider": reviewer.provider,
             "reviewer_model": run_res.model,
+            "transport": run_res.safe_meta.get("transport"),
+            "fallback_from": run_res.safe_meta.get("fallback_from"),
             "reviewer_session_id": run_res.session_id,
             "raw_verdict": raw_verdict,
             "effective_verdict": actual_kind,

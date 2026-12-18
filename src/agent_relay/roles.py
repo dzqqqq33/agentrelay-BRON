@@ -106,6 +106,8 @@ class RoleSpec:
             self.cmd = c if c else None
         self.extra_args = [str(x) for x in (self.extra_args or [])]
         self.env = {str(k): str(v) for k, v in (self.env or {}).items()}
+        if any(config.SECRET_ENV_RE.search(k) for k in self.env):
+            raise ValueError("Role settings are persisted. Supply secrets via process environment only.")
         self.timeout_sec = int(self.timeout_sec)
         if self.timeout_sec <= 0:
             raise ValueError(f"Invalid timeout_sec {self.timeout_sec!r} for role {self.role_id!r}: must be > 0")

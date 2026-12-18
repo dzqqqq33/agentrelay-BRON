@@ -205,7 +205,8 @@ def terminate_process(record: dict, grace: float = 5.0) -> dict:
 def _spawn_contained(argv: list[str], *, cwd: Path, env: dict, stdout, stderr, unit_prefix: str) -> tuple[subprocess.Popen, str | None, int | None]:
     resolved = shutil.which(argv[0], path=env.get("PATH"))
     if not resolved and not Path(argv[0]).is_file():
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+        raise FileNotFoundError(errno.ENOENT, "Install the tool CLI (Claude Code or Codex CLI), "
+                                "fix PATH or set --worker-cmd. HTTP cannot execute tasks", argv[0])
     use_scope = scope_supported()
     unit = f"{unit_prefix}.scope" if use_scope else None
     spawn_argv = ["systemd-run", "--user", "--scope", f"--unit={unit}", "--quiet", "--", *argv] if use_scope else argv
