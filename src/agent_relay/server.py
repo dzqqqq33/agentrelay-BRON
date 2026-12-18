@@ -52,6 +52,77 @@ class RelayServerState:
         return self.root / run_id
 
 
+def _panels(srv):
+    if srv.bound_run:
+        return []
+    from .mcp_server import read_text
+
+    root = srv.root.parent / "panels"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    rows = []
+    for directory in sorted(root.iterdir()):
+        pid = directory.name
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", pid):
+            continue
+        try:
+            state = json.loads(read_text(root, directory / "panel.json", 4 * 1024 * 1024))
+            if state["panel_id"] != pid:
+                continue
+            analysts = state["profile"]["analysts"]
+            submitted = state.get("r1_submissions", {})
+            if not isinstance(analysts, list) or not analysts or not isinstance(submitted, dict):
+                continue
+            pending = [a for a in analysts if a["role_id"] not in submitted]
+            status = state["status"]
+            step = {"ready_to_lock": "lock-spec", "spec_locked": "execute",
+                    "r2_challenge_required": "challenge-r2", "escalate_to_user": "resolve-escalation"}.get(status)
+            if step == "execute" and state.get("execution"):
+                step = None
+            if status == "collecting_r1":
+                step = "arbitrate" if not pending else "run-r1"
+                if pending and all(a.get("provider") in ("host", "manual") for a in pending):
+                    step = "submit-r1"
+            group = "pipeline" if step == "execute" else "panel"
+            hint = f"relay {group} {step} {pid}" if step else None
+            if step == "submit-r1":
+                hint += " --role ROLE --file FILE"
+            elif step == "resolve-escalation":
+                hint += " --choice {lead,challenger}"
+            rows.append(dict(panel_id=pid, status=status, action=step, command=hint,
+                             r1_total=len(analysts), r1_received=len(analysts) - len(pending)))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+    return rows
+
+
+def _inbox(srv, panels):
+    groups = dict(human=[], review=[], panels=[p for p in panels if p["action"]])
+    paths = [srv.bound_run] if srv.bound_run else sorted(srv.root.glob("*"))
+    for run in paths:
+        if not RUN_ID_RE.fullmatch(run.name) or run.is_symlink() or (run / "state.json").is_symlink():
+            continue
+        try:
+            state = store.load(run)
+            ids = [s["id"] for s in store.unresolved_steering(state)]
+            sync = (state.get("workspace") or {}).get("sync_status")
+            turn = state["next"]
+            reasons = []
+            if turn == "user":
+                reasons.append("user")
+            if ids:
+                reasons.append("steering")
+            if sync == "failed":
+                reasons.append("sync_failed")
+            if reasons or turn == "reviewer":
+                groups["human" if reasons else "review"].append(dict(
+                    id=run.name, next=turn, reasons=reasons or ["review"],
+                    unresolved_steering_ids=ids, sync_status=sync))
+        except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
+            continue
+    return groups
+
+
 def make_handler(srv_state: RelayServerState):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -133,6 +204,12 @@ def make_handler(srv_state: RelayServerState):
                 return
 
             try:
+                if path in ("/api/panels", "/api/inbox"):
+                    panels = _panels(srv_state)
+                    data = {"panels": panels} if path == "/api/panels" else _inbox(srv_state, panels)
+                    self._send_json(200, {"ok": True, **data})
+                    return
+
                 if path == "/api/runs":
                     if srv_state.bound_run:
                         data = dict(
@@ -229,14 +306,19 @@ def make_handler(srv_state: RelayServerState):
                     return
 
                 if path == "/api/pause":
-                    action = "STOP" if data.get("action") == "STOP" else "PAUSE"
+                    action = data.get("action", "PAUSE")
+                    if action not in ("PAUSE", "STOP"):
+                        raise ValueError("Expected PAUSE or STOP")
                     reason = str(data.get("reason") or "Logical pause from web dashboard").strip()
-                    # Browser v1.0 performs logical pause/stop only; hard-cancel stays in CLI until v1.1
+                    # The browser controls dispatch. Process termination requires the CLI.
                     res = store.cancel_run(
                         rp,
                         action=action,
                         body=reason,
                         hard_kill=False,
+                        require_attempt=True,
+                        expected_attempt_id=data.get("expected_attempt_id"),
+                        expected_revision=data.get("expected_revision"),
                         request_id=req_id,
                     )
                     self._send_json(200, {"ok": True, "result": res})
@@ -254,6 +336,7 @@ def make_handler(srv_state: RelayServerState):
                         kind=kind,
                         body=str(data.get("body") or ""),
                         expected_sha=data.get("expected_sha"),
+                        steer_dispositions=data.get("steer_dispositions"),
                         request_id=req_id,
                     )
                     self._send_json(200, {"ok": True, "result": res})
@@ -280,7 +363,7 @@ def make_handler(srv_state: RelayServerState):
             except PermissionError as exc:
                 self._send_json(403, {"error": str(exc)})
             except store.ConflictError as exc:
-                self._send_json(409, {"error": str(exc), "conflict": True})
+                self._send_json(409, {"error": str(exc), "conflict": True, "code": exc.code})
             except (ValueError, TypeError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:

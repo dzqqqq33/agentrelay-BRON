@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from . import checkpoint, providers, runtime
-from .store import latest_delivery_event, load, pending_steering, unresolved_steering
+from .store import active_attempts, latest_delivery_event, load, pending_steering, unresolved_steering
 
 _STREAM_CACHE: dict[str, dict] = {}
 
@@ -427,6 +427,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
     brief_line = _clip(events[0]["body"].splitlines()[0] if events else "", 80)
     attempts = state.get("attempts", [])
     latest_attempt = attempts[-1] if attempts else None
+    active = active_attempts(state)
     attempt_info = None
     stream_info = None
     stderr_tail = []
@@ -509,6 +510,8 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         partner=state.get("partner"),
         attempt_count=len(attempts),
         latest_attempt=attempt_info,
+        attempt_id=active[-1]["attempt_id"] if active else None,
+        sync_status=(ws or {}).get("sync_status"),
         stream=stream_info,
         stderr_tail=stderr_tail,
         workspace=ws_info,
@@ -586,7 +589,7 @@ def list_runs(root: Path, include_all: bool = False) -> dict:
                 continue
             ws = info.get("workspace") or {}
             active_like = info["next"] != "closed" or ws.get("lifecycle") in ("active", "accepted", "stopped")
-            if include_all or active_like:
+            if include_all or active_like or ws.get("sync_status") == "failed":
                 items.append(info)
     items.sort(key=lambda x: x.get("last_time") or "", reverse=True)
     return dict(runs=items, overlaps=find_overlaps(items))

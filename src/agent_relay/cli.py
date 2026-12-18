@@ -481,7 +481,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # serve / demo
     p_srv = sub.add_parser("serve", help="launch zero-dependency loopback web dashboard")
-    p_srv.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
+    scope = p_srv.add_mutually_exclusive_group()
+    scope.add_argument("--run", dest="run_id", help="bind dashboard to one run UUID")
+    scope.add_argument("run", nargs="?", type=Path, help="optional run path (default writable; overview read-only)")
     p_srv.add_argument(
         "--port",
         type=int,
@@ -1233,6 +1235,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "serve":
             bound = args.run.resolve() if args.run else None
+            if args.run_id is not None:
+                if not server.RUN_ID_RE.fullmatch(args.run_id):
+                    raise ValueError("Expected a run UUID")
+                bound = (runs_root / args.run_id).resolve()
+                if bound.parent != runs_root or bound.name != args.run_id or not (bound / "state.json").is_file():
+                    raise ValueError("Unknown run UUID")
             writable = (bound is not None) and (not args.readonly)
             server.serve_forever(
                 root=runs_root,

@@ -722,6 +722,7 @@ def cancel_run(
     expected_attempt_id: str | None = None,
     hard_kill: bool = True,
     require_attempt: bool = False,
+    expected_revision: int | None = None,
     request_id: str | None = None,
 ) -> dict:
     from . import runtime
@@ -732,10 +733,14 @@ def cancel_run(
     with locked(run):
         state = load(run)
         cached = _check_idempotency(state, request_id, "cancel",
-                                    action=action, grace=grace, body=body, expected_attempt_id=expected_attempt_id, hard_kill=hard_kill, require_attempt=require_attempt)
+                                    action=action, grace=grace, body=body, expected_attempt_id=expected_attempt_id, hard_kill=hard_kill,
+                                    require_attempt=require_attempt,
+                                    **({"expected_revision": expected_revision} if expected_revision is not None else {}))
         if cached is not None:
             return cached
         last = state["events"][-1]
+        if expected_revision is not None and last["seq"] != expected_revision:
+            raise ConflictError("Gate changed before cancellation", code="STALE_REVISION", field="expected_revision")
         ids = [a["attempt_id"] for a in active_attempts(state)]
         if ((expected_attempt_id is not None and ids != [expected_attempt_id])
                 or (require_attempt and ids and not expected_attempt_id)):

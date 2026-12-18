@@ -25,6 +25,10 @@
     tab: 'stream',
     diffMode: 'inc',
     confirmAction: null,
+    pendingPause: null,
+    pollVersion: 0,
+    polling: false,
+    panelId: '',
     draftAnchor: null, // { runId, revision, sha } pinned when user begins typing reply
     timer: null,
   };
@@ -181,6 +185,79 @@
       state.overlaps.map((o) => `<span class="mono">${esc(o.path)}</span> (${esc(o.runs.join(', '))})`).join('; ');
   }
 
+  function selectRun(id) {
+    state.selectedId = id;
+    state.detailEtag = '';
+    state.detail = state.confirmAction = state.pendingPause = state.draftAnchor = null;
+    for (const key of ['user-reply-input', 'steer-input', 'verify-waive-reason']) $(key).value = '';
+    $('dispositions').replaceChildren();
+    delete $('dispositions').dataset.signature;
+    renderDetail();
+  }
+
+  function renderInbox(data) {
+    const groups = [['human', 'Human decision'], ['review', 'Review'], ['panels', 'Advance panel']];
+    const count = groups.reduce((n, [key]) => n + data[key].length, 0);
+    $('inbox').classList.remove('hidden');
+    $('inbox-count').textContent = count ? String(count) : 'All clear';
+    const html = groups.map(([key, title]) => {
+      if (!data[key].length) return '';
+      const buttons = data[key].map(item => {
+        const id = item.panel_id || item.id;
+        const label = item.panel_id
+          ? `${id} · ${item.action} · R1 ${item.r1_received}/${item.r1_total}`
+          : `${id.slice(0, 8)} · ${item.reasons.join(', ')} ${item.unresolved_steering_ids.join(', ')}`;
+        return `<button class="btn btn-ghost small" data-${item.panel_id ? 'panel' : 'run'}="${esc(id)}"
+          aria-current="${id === state.selectedId}">${esc(label)}</button>`;
+      }).join('');
+      return `<div class="inbox-group inbox-${key}"><strong>${title} (${data[key].length})</strong>${buttons}</div>`;
+    }).join('');
+    const list = $('inbox-list');
+    if (list.dataset.html !== html) {
+      list.innerHTML = html;
+      list.dataset.html = html;
+    }
+    const hint = () => {
+      $('panel-command').textContent = data.panels.find(p => p.panel_id === state.panelId)?.command || '';
+    };
+    hint();
+    list.onclick = event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      state.panelId = button.dataset.panel || '';
+      hint();
+      if (button.dataset.run) {
+        if (button.dataset.run !== state.selectedId) selectRun(button.dataset.run);
+        renderRunSelect();
+        pollNow(true);
+        $('detail').scrollIntoView({ block: 'nearest' });
+      }
+    };
+  }
+
+  function pauseKey(run, action) {
+    return JSON.stringify([run.id, run.revision, run.attempt_id ?? null, action]);
+  }
+
+  function renderDispositions(r, unresolved) {
+    const box = $('dispositions');
+    const eligible = (r.steering || []).filter(s => unresolved.has(s.id) &&
+      ['injected', 'addressed', 'delivered'].includes(s.status));
+    if (!state.writable || r.next !== 'user' || r.last_kind !== 'READY_FOR_REVIEW') eligible.length = 0;
+    const signature = JSON.stringify([r.id, r.revision, eligible.map(s => [s.id, s.disposition])]);
+    if (box.dataset.signature === signature) return;
+    box.dataset.signature = signature;
+    box.innerHTML = eligible.map(s => `<label class="disposition" data-id="${esc(s.id)}">
+      ${esc(s.id)}
+      <select class="run-select" aria-label="Decision for ${esc(s.id)}">
+        <option value="">Unresolved</option>
+        ${['rejected', 'deferred'].includes(s.disposition) ? '<option value="confirmed">Confirm decision</option>' : ''}
+        <option value="waived">Waive</option>
+      </select>
+      <input class="input-area" placeholder="Reason required on acceptance" aria-label="Reason for ${esc(s.id)}">
+    </label>`).join('');
+  }
+
   function renderDetail() {
     const r = state.detail;
     if (!r) {
@@ -224,6 +301,8 @@
     const metaParts = [`#${r.revision}`, `feedback ${r.used}/${r.limit}`];
     if (r.session_origin) metaParts.push(r.session_origin);
     if (r.partner?.owner_id) metaParts.push(`partner:${r.partner.owner_id}`);
+    if (r.attempt_id || att?.attempt_id) metaParts.push(`${r.attempt_id ? 'attempt' : 'last attempt'} ${r.attempt_id || att.attempt_id}`);
+    if (r.sync_status) metaParts.push(`sync ${r.sync_status}`);
     $('rev-meta').textContent = metaParts.join(' · ');
     $('brief-text').textContent = r.brief || '(no brief)';
 
@@ -264,11 +343,14 @@
     }
 
     const closed = r.next === 'closed';
-    const canWrite = state.writable && !closed;
+    if (state.confirmAction && state.confirmAction.key !== pauseKey(r, state.confirmAction.action)) {
+      state.confirmAction = null;
+    }
+    const canWrite = state.writable && !closed && !state.pendingPause;
     $('btn-pause').disabled = !canWrite;
     $('btn-stop').disabled = !canWrite;
-    $('btn-pause').textContent = state.confirmAction === 'PAUSE' ? 'Confirm Logical Pause?' : 'Pause Dispatch';
-    $('btn-stop').textContent = state.confirmAction === 'STOP' ? 'Confirm Stop Run?' : 'Stop Run';
+    $('btn-pause').textContent = state.confirmAction?.action === 'PAUSE' ? 'Confirm Logical Pause?' : 'Pause Dispatch';
+    $('btn-stop').textContent = state.confirmAction?.action === 'STOP' ? 'Confirm Stop Run?' : 'Stop Run';
 
     // Verification gate card
     const verifs = r.verifications || [];
@@ -337,7 +419,10 @@
     $('btn-steer-send').disabled = !state.writable;
     $('btn-steer-resume').disabled = !state.writable;
     $('btn-steer-resume').classList.toggle('hidden', r.next !== 'user');
-    $('steer-list').innerHTML = steering.slice(-6).map((s) => {
+    $('unresolved').textContent = unresolved.size ? `Unresolved · ${[...unresolved].join(', ')}` : '';
+    renderDispositions(r, unresolved);
+    const ordered = [...steering].reverse().sort((a, b) => Number(unresolved.has(b.id)) - Number(unresolved.has(a.id)));
+    $('steer-list').innerHTML = ordered.slice(0, Math.max(6, unresolved.size)).map((s) => {
       const clearBtn = (s.status === 'queued' || s.status === 'pending') && state.writable
         ? `<button class="btn btn-ghost small" data-clear="${esc(s.id)}" type="button">Cancel</button>`
         : '';
@@ -437,22 +522,26 @@
   }
 
   async function pollNow(force = false) {
+    if (state.polling && !force) return;
+    const version = ++state.pollVersion;
+    state.polling = true;
     try {
       const q = new URLSearchParams({ all: state.includeAll ? '1' : '0' });
       if (!force && state.runsEtag) q.set('etag', state.runsEtag);
       const res = await apiFetch(`/api/runs?${q}`);
+      if (version !== state.pollVersion) return;
       if (res.status === 401) {
         $('mode-badge').textContent = '● Auth required';
         return;
       }
       const data = await res.json();
+      if (version !== state.pollVersion) return;
       if (data.ok && !data.unchanged) {
         state.runsEtag = data.etag;
         state.runs = data.runs || [];
         state.overlaps = data.overlaps || [];
         if (!state.selectedId || !state.runs.some((x) => x.id === state.selectedId)) {
-          state.selectedId = state.boundRunId || state.runs[0]?.id || '';
-          state.detailEtag = '';
+          selectRun(state.boundRunId || state.runs[0]?.id || '');
         }
         renderRunSelect();
         renderOverlaps();
@@ -464,6 +553,11 @@
         if (!force && state.detailEtag) dq.set('etag', state.detailEtag);
         const dres = await apiFetch(`/api/run?${dq}`);
         const ddata = await dres.json();
+        if (version !== state.pollVersion) return;
+        if (!ddata.ok || (!ddata.unchanged && ddata.run?.id !== reqId)) {
+          selectRun(reqId);
+          throw new Error('Run unavailable');
+        }
         // Verify selected run did not change while response was in flight
         if (ddata.ok && !ddata.unchanged && reqId === state.selectedId) {
           state.detailEtag = ddata.etag;
@@ -474,17 +568,26 @@
         state.detail = null;
         renderDetail();
       }
+      if (state.standalone) {
+        const inbox = await (await apiFetch('/api/inbox')).json();
+        if (version !== state.pollVersion) return;
+        if (!inbox.ok) throw new Error('Inbox unavailable');
+        renderInbox(inbox);
+      }
       $('mode-badge').textContent = `● 2s live · ${state.writable ? 'writable' : 'read-only'}`;
     } catch {
+      if (version !== state.pollVersion) return;
+      state.confirmAction = null;
+      renderDetail();
       $('mode-badge').textContent = '● disconnected';
+    } finally {
+      if (version === state.pollVersion) state.polling = false;
     }
   }
 
   // Event listeners
   $('run-select').onchange = (e) => {
-    state.selectedId = e.target.value;
-    state.detailEtag = '';
-    state.confirmAction = null;
+    selectRun(e.target.value);
     pollNow(true);
   };
   $('chk-all').onchange = (e) => {
@@ -539,19 +642,33 @@
   $('btn-steer-resume').onclick = () => doSteer(true);
 
   async function doPause(action) {
-    if (!state.selectedId) return;
-    if (state.confirmAction !== action) {
-      state.confirmAction = action;
+    const r = state.detail;
+    if (!r || r.id !== state.selectedId || !state.writable || state.pendingPause) return;
+    const key = pauseKey(r, action);
+    if (state.confirmAction?.key !== key) {
+      state.confirmAction = { key, action, request_id: newReqId() };
       renderDetail();
       return;
     }
+    const intent = state.confirmAction;
+    state.pendingPause = intent;
     state.confirmAction = null;
+    renderDetail();
     try {
-      await apiPost('/api/pause', { id: state.selectedId, action });
-      showToast(`${action} recorded (dispatch stopped; use CLI 'relay cancel' for OS process-tree hard-kill)`);
-      await pollNow(true);
+      await apiPost('/api/pause', { id: r.id, action, expected_revision: r.revision,
+        expected_attempt_id: r.attempt_id ?? null, request_id: intent.request_id });
+      if (state.pendingPause !== intent || !state.detail || pauseKey(state.detail, action) !== key) return;
+      showToast(`${action} recorded. Dispatch stopped. Running processes require relay cancel.`);
     } catch (err) {
+      if (state.pendingPause !== intent || !state.detail || pauseKey(state.detail, action) !== key) return;
+      if (!err.conflict) state.confirmAction = intent;
       showToast(err.message, true);
+    } finally {
+      if (state.pendingPause === intent) {
+        state.pendingPause = null;
+        renderDetail();
+        await pollNow(true);
+      }
     }
   }
   $('btn-pause').onclick = () => doPause('PAUSE');
@@ -566,7 +683,21 @@
     }
     const anchor = state.draftAnchor || { runId: state.detail.id, revision: state.detail.revision, sha: state.detail.locked_sha || null };
     try {
+      if (anchor.runId !== state.selectedId || anchor.revision !== state.detail.revision) {
+        throw new Error('Gate changed. Clear your draft and review the new gate.');
+      }
+      const decisions = [];
+      if (kind === 'ACCEPT') {
+        for (const row of $('dispositions').querySelectorAll('.disposition')) {
+          const disposition = row.querySelector('select').value;
+          if (!disposition) continue;
+          const reason = row.querySelector('input').value.trim();
+          if (!reason) throw new Error(`Enter a reason for ${row.dataset.id}`);
+          decisions.push({ id: row.dataset.id, disposition, reason });
+        }
+      }
       await apiPost('/api/user-reply', {
+        ...(decisions.length ? { steer_dispositions: decisions } : {}),
         id: anchor.runId,
         at: anchor.revision,
         expected_sha: anchor.sha,

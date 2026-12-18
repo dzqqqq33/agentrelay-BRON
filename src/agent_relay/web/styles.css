@@ -187,3 +187,14 @@ body {
 .empty { text-align: center; padding: 28px 16px; background: var(--r-surface); border: 1px dashed var(--r-line); border-radius: 10px; }
 .empty-title { font-weight: 600; margin-bottom: 6px; }
 .empty-sub { font-size: 12px; color: var(--r-fg-muted); }
+
+#inbox-list { max-height: 11rem; overflow: auto; }
+.inbox-group { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.inbox-group strong { font-size: 12px; min-width: 7em; }
+.inbox-group button { overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.inbox-group button[aria-current="true"] { border-color: var(--r-accent); color: var(--r-accent); }
+#panel-command:not(:empty) { display: block; margin-top: 8px; padding: 8px; background: var(--r-code-bg); overflow-wrap: anywhere; }
+#unresolved, .steer-tag.unresolved, .inbox-human strong { color: var(--r-warn); }
+#unresolved { overflow-wrap: anywhere; }
+.disposition { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.disposition input { min-width: 8em; flex: 1; }

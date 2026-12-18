@@ -196,3 +196,93 @@ class ServerTest(unittest.TestCase):
         ):
             server.serve_forever(root=self.runs, bound_run=self.run, writable=True, port=0, open_browser=True)
         self.assertIn("Could not open a local browser automatically", buf_fail.getvalue())
+
+    def _authenticated(self, bound=None):
+        _, st = self._start_srv(bound_run=bound)
+        headers = {"Origin": f"http://127.0.0.1:{st.port}"}
+        code, result = self._req(st.port, "/api/auth/exchange", "POST", {"bootstrap": st.bootstrap_code}, headers)
+        self.assertEqual(code, 200)
+        headers["X-Relay-Token"] = result["token"]
+        return st.port, headers
+
+    def test_inbox_scope_and_panel_phases(self):
+        from agent_relay import panel, roles
+        port, headers = self._authenticated()
+        for path in ("/api/panels", "/api/inbox"):
+            self.assertEqual(self._req(port, path)[0], 401)
+        panel.init_panel(self.base, brief="private prompt", repo=self.repo, panel_id="one", profile=roles.default_profile())
+        root = self.base / "panels"
+        (root / "bad").mkdir()
+        (root / "bad/panel.json").write_text("{")
+        (root / "linked").symlink_to(root / "one")
+        st = panel.load_panel(self.base, "one")
+        for status, action in (("collecting_r1", "run-r1"), ("collecting_r1", "arbitrate"),
+                               ("r2_challenge_required", "challenge-r2"), ("ready_to_lock", "lock-spec"),
+                               ("spec_locked", "execute"), ("launching", None)):
+            if action == "arbitrate":
+                st["r1_submissions"] = {a["role_id"]: {} for a in st["profile"]["analysts"]}
+            st["status"] = status
+            panel.save_panel(self.base, "one", st)
+            code, data = self._req(port, "/api/panels", headers=headers)
+            self.assertEqual(code, 200)
+            self.assertEqual([p["action"] for p in data["panels"]], [action])
+            self.assertNotIn("profile", str(data))
+            inbox = self._req(port, "/api/inbox", headers=headers)[1]
+            self.assertEqual(inbox["panels"], data["panels"] if action else [])
+        store.post_event(self.run, actor="worker", at=1, kind="NEED_DECISION", body="review")
+        def inbox():
+            return self._req(port, "/api/inbox", headers=headers)[1]
+        self.assertEqual(inbox()["review"][0]["id"], self.run.name)
+        store.steer_add(self.run, "pending")
+        self.assertEqual(inbox()["human"][0]["unresolved_steering_ids"], ["st-1"])
+        self.assertFalse(inbox()["review"])
+        state = store.load(self.run)
+        state["next"] = "closed"
+        state["workspace"].update(sync_status="failed", lifecycle="merged")
+        store.commit(self.run, state)
+        self.assertEqual(inbox()["human"][0]["reasons"], ["sync_failed"])
+        self.assertEqual(self._req(port, "/api/runs", headers=headers)[1]["runs"][0]["id"], self.run.name)
+        other = store.init_run(root=self.runs, wt_root=self.trees, brief="other", worker="generic",
+                               reviewer="manual", participants={}, runtime_config=None)
+        store.post_event(other, actor="user", at=1, kind="PAUSE", body="wait")
+        port, headers = self._authenticated(other)
+        self.assertFalse(self._req(port, "/api/panels", headers=headers)[1]["panels"])
+        self.assertFalse(inbox()["panels"])
+        self.assertEqual([x["id"] for x in inbox()["human"]], [other.name])
+        self.assertEqual(inbox()["human"][0]["reasons"], ["user"])
+
+    def test_pause_pins_attempt_revision_and_request(self):
+        port, headers = self._authenticated(self.run)
+        state = store.load(self.run)
+        state["attempts"] = [dict(attempt_id="a2", gate_seq=1, status="claimed", attempt_dir=str(self.run))]
+        state["workspace"]["sync_status"] = "failed"
+        store.commit(self.run, state)
+        detail = self._req(port, "/api/run?id=" + self.run.name, headers=headers)[1]["run"]
+        self.assertEqual((detail["attempt_id"], detail["sync_status"]), ("a2", "failed"))
+        payload = dict(id=self.run.name, action="PAUSE", expected_revision=1,
+                       expected_attempt_id="a2", request_id="pause-1")
+        def pause(**updates):
+            return self._req(port, "/api/pause", "POST", dict(payload, **updates), headers)
+        for wrong in ("a1", None):
+            self.assertEqual(pause(expected_attempt_id=wrong)[1]["code"], "ATTEMPT_MISMATCH")
+        self.assertEqual(pause(expected_revision=0)[1]["code"], "STALE_REVISION")
+        self.assertEqual(store.load(self.run)["next"], "worker")
+        first = pause()
+        self.assertEqual(first[0], 200)
+        self.assertEqual(first, pause())
+        self.assertEqual(pause(action="STOP")[1]["code"], "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(store.load(self.run)["next"], "user")
+
+    def test_user_accept_requires_explicit_disposition(self):
+        port, headers = self._authenticated(self.run)
+        store.steer_add(self.run, "check")
+        state = store.load(self.run)
+        store.inject_steering(state, store.pending_steering(state), "manual", 1)
+        store.commit(self.run, state)
+        store.post_event(self.run, actor="worker", at=1, kind="READY_FOR_REVIEW", red=True, body="done")
+        body = dict(id=self.run.name, kind="ACCEPT", at=2, body="approved",
+                    expected_sha=store.load(self.run)["events"][-1]["checkpoint_sha"])
+        self.assertEqual(self._req(port, "/api/user-reply", "POST", body, headers)[0], 409)
+        body["steer_dispositions"] = [dict(id="st-1", disposition="waived", reason="out of scope")]
+        self.assertEqual(self._req(port, "/api/user-reply", "POST", body, headers)[0], 200)
+        self.assertEqual(store.load(self.run)["steering"][0]["disposition"], "waived")
