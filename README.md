@@ -35,6 +35,59 @@ See [docs/workflows.md](docs/workflows.md) for the complete routing guide, partn
 
 ---
 
+## Install as a Skill (Codex App / Claude Code)
+
+For a first install, copy this repository's HTTPS URL from **Code** on GitHub. Run the block in Bash with Git and Python 3.10+ available. It links the checkout so a later update also updates the Skill. Existing installations are left in place.
+
+```bash
+read -rp "GitHub clone URL: " RELAY_URL
+git clone "$RELAY_URL" agent-relay && (
+  cd agent-relay || exit 1
+  mkdir -p "$HOME/.local/bin" "$HOME/.codex/skills" "$HOME/.claude/skills"
+  if [ ! -e "$HOME/.local/bin/relay" ]; then
+    ln -s "$PWD/bin/relay" "$HOME/.local/bin/relay"
+  fi
+  for skills in "$HOME/.codex/skills" "$HOME/.claude/skills"; do
+    if [ ! -e "$skills/agent-relay" ]; then
+      ln -s "$PWD/skills/agent-relay" "$skills/agent-relay"
+    fi
+  done
+)
+export PATH="$HOME/.local/bin:$PATH"
+read -rsp "DeepSeek API key: " DEEPSEEK_API_KEY && export DEEPSEEK_API_KEY
+printf '\n'
+relay roles show
+relay providers check --profile agent-relay/configs/codex-deepseek.example.toml
+```
+
+If your Codex version uses [the user Skill directory](https://learn.chatgpt.com/docs/build-skills) at `~/.agents/skills`, use that directory in place of `~/.codex/skills`. [Claude Code personal Skills](https://code.claude.com/docs/en/skills) use `~/.claude/skills`. Start a new session with access to the same PATH and environment. A desktop app launched separately may need its own environment setup. Keep credentials out of prompts, Git and profiles.
+
+### Try it in conversation
+
+Open the target project. The example uses a signed-in Codex CLI for the worker and reviewer. With only Claude Code installed, also request Claude Code for those two roles. Make sure you can share the brief and review material with the selected providers.
+
+> 用 agent-relay 和 ds 一起分析缓存失效问题，用 medium 落实并存为默认。权重直接用综合能力，以后不询问权重。
+
+The current chat writes its own independent R1 stance. Relay runs DeepSeek as the external analyst. The Skill saves the roles, effort and focus preference to `~/.agent-relay/roles.toml`. In a new session, select the next task or describe it, then say the following.
+
+> 使用 agent-relay 分析和落实。
+
+Run `relay roles show` to see the active source and preferences. `relay roles save-default --no-ask-focus` reuses the current template and skips future weighting questions. `--ask-focus` restores the optional one-round question. Older profiles default to `ask_focus = true`. Say “直接默认” to skip it once. These preferences guide conversation. The CLI stays non-interactive.
+
+The following command saves the same template from the checkout.
+
+```bash
+relay roles save-default --profile configs/codex-deepseek.example.toml \
+  --override analysis.lead=host:host-session:none --override analysis.lead.authority=lead \
+  --override analysis.challenger.authority=challenger --override execution.worker=::medium \
+  --focus overall --no-ask-focus
+relay roles show
+```
+
+Use `--output PATH` for a separate TOML file, then `relay roles show --profile PATH` to inspect it. `--focus` applies weights and saves the selected `default_focus`. `--benchmarks PATH` saves the benchmark file location. Explicit question flags take precedence over `--override benchmarks.ask_focus=false`. Saving omits role environment mappings. The default path follows `RELAY_ROLES_FILE` or `RELAY_HOME` when configured. Use `--json` for the saved path and full profile.
+
+---
+
 ## 30-Second Quickstart (Zero API Keys & Zero Environment Setup)
 
 `agent-relay` requires **only Python 3.10+ (pure stdlib)** — whether you use a virtualenv, `pip`, `pipx`, `uv`, or no package manager at all is completely up to you.
@@ -114,15 +167,7 @@ relay pipeline audit-delegation "$PANEL"
 
 For a new panel, omit those overrides to switch back to the example's separate worker. Avoid launching the same locked panel twice.
 
-### Install Skills (3-Line Cheat Sheet)
-
-Symlink (or `cp -r`) `skills/agent-relay` and `skills/cross-model-debate` into your host CLI's skills folder:
-
-```bash
-mkdir -p ~/.gemini/config/skills && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.gemini/config/skills/  # Antigravity
-mkdir -p ~/.codex/skills         && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.codex/skills/          # Codex CLI
-mkdir -p ~/.claude/skills        && ln -s "$(pwd)/skills/agent-relay" "$(pwd)/skills/cross-model-debate" ~/.claude/skills/         # Claude Code
-```
+For Antigravity or the separate debate Skill, link the desired directory under `skills/` into your client's skill directory.
 
 ---
 

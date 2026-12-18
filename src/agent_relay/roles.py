@@ -2,9 +2,10 @@
 from dataclasses import dataclass, field, replace
 import json
 import math
+import re
 from pathlib import Path
 
-from . import config
+from . import config, store, verification
 
 STAGES = ("analysis", "execution", "review")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -316,11 +317,13 @@ class BenchmarksConfig:
     temperature: float = 10.0
     min_weight: float = 0.15
     max_weight: float = 0.80
+    ask_focus: bool = True
 
     def __post_init__(self) -> None:
         if self.file is not None:
             f = str(self.file).strip()
             self.file = f if f else None
+        self.ask_focus = _parse_bool(self.ask_focus, label="benchmarks.ask_focus")
         self.default_focus = str(self.default_focus or "overall").strip().lower() or "overall"
         self.temperature = float(self.temperature)
         if not math.isfinite(self.temperature) or self.temperature <= 0.0:
@@ -334,6 +337,7 @@ class BenchmarksConfig:
         return {
             "file": self.file,
             "default_focus": self.default_focus,
+            "ask_focus": self.ask_focus,
             "temperature": self.temperature,
             "min_weight": self.min_weight,
             "max_weight": self.max_weight,
@@ -346,6 +350,7 @@ class BenchmarksConfig:
         return cls(
             file=data.get("file"),
             default_focus=data.get("default_focus", "overall"),
+            ask_focus=data.get("ask_focus", True),
             temperature=float(data.get("temperature", 10.0)),
             min_weight=float(data.get("min_weight", 0.15)),
             max_weight=float(data.get("max_weight", 0.80)),
@@ -422,8 +427,12 @@ class WorkflowProfile:
         executor = replace(self.executor, extra_args=list(self.executor.extra_args), env=dict(self.executor.env))
         reviewer = replace(self.reviewer, extra_args=list(self.reviewer.extra_args), env=dict(self.reviewer.env))
 
+        benchmarks = replace(self.benchmarks)
         for raw in overrides:
             role_id, parsed = parse_override_spec(raw)
+            if role_id == "benchmarks" and "ask_focus" in parsed:
+                benchmarks = replace(benchmarks, **parsed)
+                continue
             matched = False
             for idx, a in enumerate(analysts):
                 if a.role_id == role_id:
@@ -446,7 +455,7 @@ class WorkflowProfile:
             reviewer=reviewer,
             arbitration=ArbitrationPolicy.from_dict(self.arbitration.to_dict()),
             execution_backend=ExecutionBackendConfig.from_dict(self.execution_backend.to_dict()),
-            benchmarks=BenchmarksConfig.from_dict(self.benchmarks.to_dict()),
+            benchmarks=benchmarks,
         )
 
     def to_dict(self) -> dict:
@@ -517,6 +526,8 @@ def parse_override_spec(raw: str) -> tuple[str, dict]:
     if not lhs:
         raise ValueError(f"Invalid --override {raw!r}: missing role_id before '='")
 
+    if lhs == "benchmarks.ask_focus":
+        return "benchmarks", {"ask_focus": _parse_bool(rhs, label=lhs)}
     if "." in lhs:
         base_role, attr = lhs.rsplit(".", 1)
         attr_clean = attr.strip()
@@ -606,7 +617,7 @@ def format_roles_table(prof: WorkflowProfile) -> str:
         f"| hard_evidence={','.join(prof.arbitration.hard_evidence_types)}",
         f"ExecutionBackend: kind={prof.execution_backend.kind} | verify={prof.execution_backend.verify_policy} "
         f"| helper={prof.execution_backend.helper_policy} | sandbox={prof.execution_backend.sandbox}",
-        f"Benchmarks: default_focus={prof.benchmarks.default_focus} | T={prof.benchmarks.temperature} "
+        f"Benchmarks: default_focus={prof.benchmarks.default_focus} | ask_focus={str(prof.benchmarks.ask_focus).lower()} | T={prof.benchmarks.temperature} "
         f"| bounds=[{prof.benchmarks.min_weight:.2f}, {prof.benchmarks.max_weight:.2f}]",
         "",
         f"{'ROLE_ID':<20} {'STAGE':<10} {'PROVIDER':<10} {'MODEL':<18} {'EFFORT':<7} {'WEIGHT':<14} "
@@ -689,16 +700,19 @@ def default_profile() -> WorkflowProfile:
     )
 
 
+def profile_path(path: Path | str | None = None) -> Path | None:
+    if path is not None:
+        return Path(path).expanduser().resolve()
+    default = config.roles_config_path()
+    return default if default.is_file() else None
+
+
 def load_profile(path: Path | str | None = None, *, overrides: list[str] | None = None) -> WorkflowProfile:
     """Load WorkflowProfile from .toml or .json (or ~/.agent-relay/roles.toml / built-in default), then apply overrides."""
-    if path is None:
-        default_file = config.roles_config_path()
-        if default_file.is_file():
-            path = default_file
-    if path is None:
+    p = profile_path(path)
+    if p is None:
         prof = default_profile()
     else:
-        p = Path(path).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"Profile config not found: {p}")
         text = p.read_text(encoding="utf-8")
@@ -714,3 +728,44 @@ def load_profile(path: Path | str | None = None, *, overrides: list[str] | None 
                 raw = json.loads(text)
         prof = WorkflowProfile.from_dict(raw)
     return prof.apply_overrides(overrides)
+
+
+def render_profile_toml(prof: WorkflowProfile) -> str:
+    """Serialize fixed profile fields only. Runtime environment mappings never travel."""
+    from .weights import parse_focus
+
+    parse_focus(prof.benchmarks.default_focus)
+    data = prof.to_dict()
+    for role in [*data["analysts"], data["executor"], data["reviewer"]]:
+        role.pop("env", None)
+
+    def literal(value):
+        # These sections only contain scalars and arrays of strings.
+        return json.dumps(value, ensure_ascii=False, allow_nan=False).replace("\x7f", "\\u007f")
+
+    lines = [f'name = {literal(data["name"])}']
+    for section in ("benchmarks", "arbitration", "execution_backend", "analysts", "executor", "reviewer"):
+        many = section == "analysts"
+        for values in data[section] if many else [data[section]]:
+            lines.extend(("", f"[[{section}]]" if many else f"[{section}]"))
+            for key, value in values.items():
+                if value is not None:
+                    lines.append(f"{key} = {literal(value)}")
+    text = "\n".join(lines) + "\n"
+    # Reject credentials in command strings, URLs and split argument lists before writing.
+    if verification.redact(text) != text or re.search(
+        r'(?i)--(?:api[-_]?key|password|token|secret|auth[-_]?token)\b|://[^/\s"]+:[^/\s"]+@'
+        r'|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', text
+    ):
+        raise ValueError("Profile contains possible credentials. Use process environment variables instead.")
+    parsed = WorkflowProfile.from_dict(config.loads_toml(text))
+    if parsed.to_dict() != WorkflowProfile.from_dict(data).to_dict():
+        raise ValueError("Profile did not round-trip through TOML")
+    return text
+
+
+def save_profile(prof: WorkflowProfile, path: Path | str) -> Path:
+    """Validate before creating or atomically replacing the target."""
+    path = Path(path).expanduser().absolute()
+    store.atomic_write(path, render_profile_toml(prof))
+    return path

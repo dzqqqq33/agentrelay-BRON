@@ -3,6 +3,8 @@
 name = "codex-deepseek"
 
 [benchmarks]
+# Set false to reuse default_focus without a question in the Skill.
+ask_focus = true
 default_focus = "overall"
 
 [arbitration]

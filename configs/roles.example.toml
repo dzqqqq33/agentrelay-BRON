@@ -21,6 +21,8 @@
 name = "oss_modular_example"
 
 [benchmarks]
+# Set false to reuse default_focus without a question in the Skill.
+ask_focus = true
 default_focus = "overall"
 temperature = 10.0
 min_weight = 0.15

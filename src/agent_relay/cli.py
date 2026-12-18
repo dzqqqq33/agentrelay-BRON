@@ -352,13 +352,22 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- roles (declarative multi-agent profiles & hot-swap overrides) ----
     p_roles = sub.add_parser("roles", help="inspect declarative role/model/effort/weight profiles & overrides")
     rsub = p_roles.add_subparsers(dest="rop", required=True)
-    p_rshow = rsub.add_parser("show", help="display resolved workflow profile")
-    p_rshow.add_argument("--profile", type=Path, help="path to .toml or .json roles profile")
-    p_rshow.add_argument("--override", action="append", default=[],
+    role_options = argparse.ArgumentParser(add_help=False)
+    role_options.add_argument("--profile", type=Path, help="path to .toml or .json roles profile")
+    role_options.add_argument("--override", action="append", default=[],
                          help="hot-swap role fields: <role>=<provider>:<model>:<effort>:<weight> or <role>.<attr>=<val>")
-    p_rshow.add_argument("--focus", help="optional benchmark focus (overall|coding|reasoning|long_context|writing|multimodal, comma-combinable)")
-    p_rshow.add_argument("--benchmarks", type=Path, help="optional path to benchmarks.toml/.json")
-    p_rshow.add_argument("--json", dest="as_json", action="store_true")
+    role_options.add_argument("--focus", help="optional benchmark focus (overall|coding|reasoning|long_context|writing|multimodal, comma-combinable)")
+    role_options.add_argument("--benchmarks", type=Path, help="optional path to benchmarks.toml/.json")
+    role_options.add_argument("--json", dest="as_json", action="store_true")
+
+    rsub.add_parser("show", parents=[role_options], help="display resolved workflow profile")
+    save = rsub.add_parser("save-default", parents=[role_options], help="save a reusable TOML profile")
+    preference = save.add_mutually_exclusive_group()
+    preference.add_argument("--ask-focus", action="store_true", default=None,
+                            help="let the Skill ask once about weighting")
+    preference.add_argument("--no-ask-focus", dest="ask_focus", action="store_false",
+                            help="reuse default_focus without asking")
+    save.add_argument("--output", type=Path, help="destination TOML file (default: user roles.toml)")
 
     # ---- weights (benchmark-driven capability weighting & dynamic Lead) ----
     p_weights = sub.add_parser("weights", help="compute benchmark-driven capability weights and dynamic Lead assignment")
@@ -1051,28 +1060,48 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "roles":
-            if args.rop == "show":
-                pre_ov, post_ov = roles.split_overrides_for_focus(args.override)
-                prof = roles.load_profile(args.profile, overrides=(pre_ov if args.focus else args.override))
-                rec = None
-                if args.focus:
-                    prof, rec = weights.apply_focus_weights(
-                        prof, focus=args.focus, benchmarks_path=args.benchmarks
-                    )
-                    if post_ov:
-                        prof = prof.apply_overrides(post_ov)
+            source = roles.profile_path(args.profile)
+            pre_ov, post_ov = roles.split_overrides_for_focus(args.override)
+            prof = roles.load_profile(source, overrides=pre_ov if args.focus else args.override)
+            rec = None
+            if args.focus:
+                prof, rec = weights.apply_focus_weights(prof, focus=args.focus, benchmarks_path=args.benchmarks)
+                prof = prof.apply_overrides(post_ov)
+            if args.rop == "save-default":
+                if rec:
+                    prof.benchmarks.default_focus = rec["focus"]
+                if args.benchmarks:
+                    if not rec:
+                        weights.load_benchmarks(args.benchmarks)
+                    prof.benchmarks.file = str(args.benchmarks.expanduser().resolve())
+                if args.ask_focus is not None:
+                    prof.benchmarks.ask_focus = args.ask_focus
+                for role in (*prof.analysts, prof.executor, prof.reviewer):
+                    spec = providers.get_provider(role.provider)
+                    if role.stage == "execution" and spec["protocol"] == providers.HTTP_PROTOCOL:
+                        raise ValueError("HTTP profiles require a tool CLI for execution")
+                    role.env.clear()
+                path = roles.save_profile(prof, args.output or config.roles_config_path())
                 if args.as_json:
-                    out = prof.summary_dict()
-                    if rec is not None:
-                        out["weight_recommendation"] = rec
-                    print(json.dumps(out, ensure_ascii=False, indent=2))
+                    print(json.dumps({"path": str(path), "profile": prof.to_dict()}, ensure_ascii=False, indent=2))
                 else:
-                    print(roles.format_roles_table(prof))
-                    if rec is not None:
-                        print("")
-                        print(f"Benchmark focus applied: {rec['focus']} (snapshot={rec.get('snapshot_date') or '-'}, lead={rec['lead_role_id']})")
-                _mark_output(rec, notify=not args.as_json)
-                return 0
+                    print(f"Saved {path}")
+                    print(f"default_focus={prof.benchmarks.default_focus}  ask_focus={str(prof.benchmarks.ask_focus).lower()}")
+                    for role in prof.all_roles().values():
+                        print(f"{role.role_id}  {role.provider}:{role.model or '-'}  effort={role.effort or '-'}")
+            elif args.as_json:
+                out = prof.summary_dict()
+                out["source"] = str(source or "built-in default")
+                if rec is not None:
+                    out["weight_recommendation"] = rec
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                print(f"Source: {source or 'built-in default'}")
+                print(roles.format_roles_table(prof))
+                if rec is not None:
+                    print(f"Benchmark focus applied: {rec['focus']} (snapshot={rec.get('snapshot_date') or '-'}, lead={prof.lead_analyst.role_id})")
+            _mark_output(rec, notify=not args.as_json or args.rop == "save-default")
+            return 0
 
         if args.command == "weights":
             if args.wop == "check":

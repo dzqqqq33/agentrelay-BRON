@@ -1,9 +1,39 @@
 ---
 name: agent-relay
-description: Standard Coordinator + Worker skill for heterogeneous local CLI coding agents sharing an ordered file-backed blackboard, 1:1 long-lived partner bindings, Git-worktree checkpoints, depth-1 helpers, verification gates, and soft-steering.
+description: Use agent-relay for blind multi-model analysis and implementation, saved role defaults, or ordered worker/reviewer handoffs. Handles requests such as “用 agent-relay 和 ds 一起分析并落实” in Codex App or Claude Code.
 ---
 
 # `agent-relay` — Coordinator & Worker Skill
+
+## Conversational Quick-Start & Default Profile
+
+For an interactive request such as “使用 agent-relay 分析和落实”, follow these steps. A dispatched worker or reviewer stays on its assigned gate and never starts a new panel.
+
+1. Run `relay roles show` first. Read the source, roles, `default_focus` and `ask_focus`. Omit `--profile` to reuse the user's saved template at `~/.agent-relay/roles.toml`. Resolve example paths relative to the real Skill directory, two levels up.
+2. Map `ds` / `deepseek` to `deepseek:deepseek-reasoner`, `kimi` to `kimi:kimi-k2-thinking` and `glm` to `glm:glm-4.7`. Map `med` / `medium` and `high` to the requested effort. For “用 medium 落实” use `--override execution.worker=::medium` to preserve the worker model.
+3. A named focus wins for this task. When `ask_focus=false` or the user says “直接默认” or “以后不询问权重”, use `default_focus` immediately. When true and a choice would help, ask at most once, offering the saved focus first. Pass the chosen value to `panel init --focus`. The CLI never prompts.
+4. In Codex App or Claude Code, **you are the host analyst**. Use `analysis.lead=host:host-session:none` and pin its authority to `lead` after weighting. Give external analysts non-lead authority. Never launch a second copy of the interactive host for R1. When starting from the built-in profile with a named peer, use the two-analyst example below to avoid a duplicate `analysis.host`. Preserve an existing custom template's peer IDs and settings.
+5. Save only on a request to remember preferences. For “和 ds 一起分析，用 medium 落实并存为默认，以后不询问权重”, run the following once from the checkout. For a preference-only change, use `relay roles save-default --no-ask-focus` on the current template. Use `--ask-focus` to restore questions. Omit both flags to preserve the current setting.
+
+```bash
+relay roles save-default --profile configs/codex-deepseek.example.toml \
+  --override analysis.lead=host:host-session:none --override analysis.lead.authority=lead \
+  --override analysis.challenger=deepseek:deepseek-reasoner --override analysis.challenger.authority=challenger \
+  --override execution.worker=::medium --focus overall --no-ask-focus
+```
+
+For the current task and later requests, check `relay providers check` and use the user's target repository. Never print keys. Confirm the brief is suitable for the external provider. Keep the host overrides on every weighted initialization because weighting can re-elect the lead. For a one-off request pass the profile and overrides directly to initialization without saving.
+
+```bash
+PANEL=$(relay panel init --json --repo "$REPO" --brief "$BRIEF" --focus "$FOCUS" \
+  --override analysis.lead=host:host-session:none --override analysis.lead.authority=lead \
+  --override analysis.challenger.authority=challenger | python3 -c 'import json,sys; print(json.load(sys.stdin)["panel_id"])')
+relay panel submit-r1 "$PANEL" --role analysis.lead --file "$HOST_R1"
+relay panel run-r1 "$PANEL" --roles analysis.challenger
+relay panel arbitrate "$PANEL"
+```
+
+Set `FOCUS` from step 3. Before submission write your independent stance to a temporary `HOST_R1` JSON file outside the target repo. Include `approach_id` (normally `primary_plan`), `stance_summary`, lists for `recommended_plan`, `files_to_change`, `invariants`, `risks` and `evidence`, a `proposed_verify_cmd` string and numeric `confidence` in [0, 1]. Keep claims unverified pending independent checks. Never include the host stance in the peer brief. Adapt `--roles` to the actual external IDs. Handle R2 or escalation before locking. At `ready_to_lock` run `relay panel lock-spec "$PANEL"`. When implementation is requested, continue with `relay pipeline execute "$PANEL"` and review the resulting gate.
 
 Authoritative protocol specification: [PROTOCOL.md](../../PROTOCOL.md). End-to-end workflow recipes & state machine: [docs/workflows.md](../../docs/workflows.md).
 
@@ -18,7 +48,7 @@ Choose the collaboration mode before launching a worker:
 | Task Type | Default Mode | Action |
 | --- | --- | --- |
 | Collaborative analysis, joint debugging, build-and-review loops, automated verification | **`agent-relay` (direct default)** | Create a dedicated board with `relay init` (use `--partner <owner_id>` when maintaining a 1:1 long-lived partner, or `--partner-slot <slot>` for per-role slots). |
-| Multi-agent blind design + decoupled execution & independent review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Ask one brief pre-task focus question (`overall` default, or `coding` / `reasoning` / `long_context` / `writing` / `multimodal`), run N≥2 blind R1 with tiered evidence-weighted arbitration, lock SHA-256 `spec.md`, then execute (`separate_session` or `in_session_subagent`) and run read-only CLI review. |
+| Multi-agent blind design + decoupled execution & independent review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Follow the saved focus preference above, run N≥2 blind R1 with tiered evidence-weighted arbitration, lock SHA-256 `spec.md`, then execute (`separate_session` or `in_session_subagent`) and run read-only CLI review. |
 | Structured cross-model debate (logic, architecture, or experimental validity) | **R1 Double-Blind → `agent-relay`** | Follow [skills/cross-model-debate/SKILL.md](../cross-model-debate/SKILL.md): isolate Peer R1 via `relay partner resolve <owner_id> --mode debate`, then move substantive conflicts onto an `agent-relay` board seeded with `--worker-session <r1_peer_sid>`, and finish with `--backflow`. |
 | Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Run the provider CLI directly, **still sharing `relay partner resolve / record-launch / record-finish`** so concurrent runs never corrupt the primary partner session. |
 | Homogeneous same-platform parallel subtasks | **Host-native subagents** | Use the host's native subagents; inside an active relay run, use `relay helper` when cross-vendor or worktree-isolated depth-1 delegation is needed. |
@@ -162,8 +192,8 @@ printf '%s\n' 'LGTM on locked SHA; edge cases covered.' | \
 
 For complex tasks requiring N≥2 blind design analysts, dynamic benchmark weighting, and decoupled execution + read-only review, use `relay roles`, `relay weights`, `relay panel`, and `relay pipeline` (see [configs/roles.example.toml](../../configs/roles.example.toml) and [configs/benchmarks.example.toml](../../configs/benchmarks.example.toml)):
 
-1. **One-round pre-task capability focus check (`relay weights`)**:
-   - Before initializing a multi-agent panel, ask the user (or default to `overall` with zero clicks) which capability focus best fits the task: `overall` (default), `coding`, `reasoning`, `long_context`, `writing`, `multimodal`, or a comma combination such as `writing,long_context`.
+1. **Capability focus preference (`relay weights`)**:
+   - Use the quick-start rules for `ask_focus`. Available categories include `overall` (default), `coding`, `reasoning`, `long_context`, `writing`, `multimodal`, or a comma combination such as `writing,long_context`.
    - `relay weights recommend --profile roles.toml --focus <focus>` computes temperature Softmax weights bounded to `[0.15, 0.80]` (`sum == 1.0`), honestly labels any missing model `unranked` with a conservative fallback, dynamically assigns `authority="lead"` to the top scorer (and `co_analyst` to the rest), and prints ready-to-paste `--override` flags.
    - Refresh benchmark scores anytime via `relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.toml`.
 2. **Declarative role hot-swap (`relay roles show`)**:
