@@ -1,5 +1,6 @@
 """Provider adapters & declarative profiles (Codex, Claude Code, DeepSeek, GLM, Kimi, Gemini, Host, Generic)."""
 from dataclasses import dataclass
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -804,9 +805,7 @@ def _enrich_codex_subagent_rollout(rec: dict) -> None:
     rollout = candidates[-1]
     try:
         with rollout.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, raw_line in enumerate(fh):
-                if idx >= 40:
-                    break
+            for raw_line in fh.read(64 * 1024).splitlines()[:40]:
                 line = raw_line.strip()
                 if not line or not line.startswith("{"):
                     continue
@@ -844,7 +843,7 @@ def _enrich_codex_subagent_rollout(rec: dict) -> None:
         return
 
 
-def inspect_subagent_delegations(events_path: Path) -> list[dict]:
+def inspect_subagent_delegations(events_path: Path, *, lines=None, previous=()) -> list[dict]:
     """Scan a provider JSONL stream and extract deduplicated native subagent delegation calls."""
     path = Path(events_path)
     if not path.is_file():
@@ -862,8 +861,11 @@ def inspect_subagent_delegations(events_path: Path) -> list[dict]:
                 by_item_id[iid] = len(ordered)
             ordered.append(rec)
 
+    for item in previous:
+        _record(item)
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        source = nullcontext(lines) if lines is not None else path.open("r", encoding="utf-8", errors="replace")
+        with source as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line or not line.startswith("{"):

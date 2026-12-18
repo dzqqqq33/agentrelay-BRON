@@ -633,7 +633,7 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
             payload=_r1_payload(approach_id="plan_a", summary="Host concurs A", plan=["Set VALUE=42"]),
         )
         panel.submit_r1(
-            self.state_root, "p-hard", role_id="analysis.challenger",
+            self.state_root, "p-hard", role_id="analysis.challenger", checked_by="auditor",
             payload=_r1_payload(
                 approach_id="plan_b",
                 summary="Challenger cites failing invariant",
@@ -653,7 +653,7 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
         # Lead refutes with counter-evidence -> escalates deadlock to user
         arb2_r2 = panel.challenge_r2(
             self.state_root,
-            "p-hard",
+            "p-hard", checked_by="auditor",
             response_payload={
                 "resolution": "refute_with_evidence",
                 "updated_plan": [],

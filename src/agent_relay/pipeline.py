@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 from . import config, panel, partner, providers, roles, store
 
@@ -299,8 +300,7 @@ class AgentRelayBackend(ExecutionBackend):
         init_nxt = initial_detail.get("next")
         init_att = initial_detail.get("latest_attempt")
         init_att_busy = bool(init_att and init_att.get("status") in ("claimed", "running"))
-        init_verifs = initial_detail.get("verifications") or []
-        init_verify_busy = any(v.get("status") in ("queued", "running") for v in init_verifs)
+        init_verify_busy = _verification_busy(initial_detail)
         if init_nxt in ("reviewer", "user", "closed") and not init_att_busy and not init_verify_busy:
             return initial_detail
 
@@ -340,9 +340,7 @@ class AgentRelayBackend(ExecutionBackend):
                 nxt = detail.get("next")
                 att = detail.get("latest_attempt")
                 att_busy = bool(att and att.get("status") in ("claimed", "running"))
-                verifs = detail.get("verifications") or []
-                verify_busy = any(v.get("status") in ("queued", "running") for v in verifs)
-
+                verify_busy = _verification_busy(detail)
                 if nxt in ("reviewer", "user", "closed") and not att_busy and not verify_busy:
                     _stop_daemon()
                     return self.status_detail(run_dir)
@@ -660,10 +658,16 @@ def _finalize_execution_gate(
     }
 
 
+def _verification_busy(detail):
+    current = _verification_for_sha(detail, detail.get("locked_sha"))
+    return bool(current and current.get("status") in ("queued", "running"))
+
+
 def _verification_for_sha(detail: dict, sha: str | None) -> dict | None:
     if not sha:
         return None
-    matches = [v for v in (detail.get("verifications") or []) if v.get("checkpoint_sha") == sha]
+    matches = [v for v in (detail.get("verifications") or [])
+               if v.get("checkpoint_sha") == sha and v.get("delivery_seq") == detail.get("revision")]
     return matches[-1] if matches else None
 
 
@@ -795,63 +799,92 @@ def execute_panel(
         brief_parts.extend(["", partner_ctx])
     brief = "\n".join(brief_parts) + "\n"
 
-    run_path = exec_backend.init_run(
-        brief=brief,
-        repo=target_repo,
-        executor=executor,
-        reviewer=reviewer,
-        sandbox=eff_sandbox,
-        verify_policy=eff_verify_policy,
-        verify_cmd=eff_verify_cmd or None,
-        verify_timeout=eb_cfg.verify_timeout,
-        helper_policy=eb_cfg.helper_policy,
-        limit=eb_cfg.limit,
-        min_free_gib=eb_cfg.min_free_gib,
-        worker_session=worker_session,
-        fork_session=fork_session,
-    )
-
-    batch = None
-    if owner_id:
-        launch = partner.record_launch(
-            state_root,
-            owner_id,
-            kind=partner_kind,
-            provider=executor.provider,
-            session_id=worker_session if partner_kind == "main" else None,
-            relay_run=str(run_path) if partner_kind == "main" else None,
-            consume_handoff=consume_handoff,
-            consume_backflow=consume_backflow,
-            backflow_ids=[n["id"] for n in partner_decision["pending_backflow"]] if consume_backflow else [],
-            slot=executor.partner_slot,
-        )
-        batch = launch.get("backflow_batch")
-
     pdir = panel.panel_dir(state_root, panel_id)
+    operation = uuid4().hex
     with store.locked(pdir):
-        st = panel.load_panel(state_root, panel_id)
-        st["profile"] = prof.to_dict()
+        current, current_spec, _ = panel.verify_locked_spec(state_root, panel_id)
+        if current["status"] != "spec_locked" or current_spec != spec_data or current.get("execution"):
+            raise ValueError("Panel changed or execution already claimed")
+        st = current
+        st["status"] = "launching"
+        st["execution"] = dict(operation_id=operation, started_at=store.timestamp())
+        panel.save_panel(state_root, panel_id, st)
+
+    def claimed():
+        current = panel.load_panel(state_root, panel_id)
+        if current["status"] != "launching" or (current.get("execution") or {}).get("operation_id") != operation:
+            raise ValueError("Execution claim changed; inspect the panel before recovery")
+        return current
+
+    try:
+        run_path = exec_backend.init_run(
+            brief=brief,
+            repo=target_repo,
+            executor=executor,
+            reviewer=reviewer,
+            sandbox=eff_sandbox,
+            verify_policy=eff_verify_policy,
+            verify_cmd=eff_verify_cmd or None,
+            verify_timeout=eb_cfg.verify_timeout,
+            helper_policy=eb_cfg.helper_policy,
+            limit=eb_cfg.limit,
+            min_free_gib=eb_cfg.min_free_gib,
+            worker_session=worker_session,
+            fork_session=fork_session,
+        )
+
+        with store.locked(pdir):
+            st = claimed()
+            st["profile"] = prof.to_dict()
+            st["execution"] = {
+                "operation_id": operation,
+                "run_path": str(run_path),
+                "repo": str(target_repo),
+                "executor": executor.to_dict(),
+                "dispatch_mode": executor.dispatch_mode,
+                "delegate_model": executor.delegate_model,
+                "delegate_effort": executor.delegate_effort,
+                "delegate_fork_context": executor.delegate_fork_context,
+                "sandbox": eff_sandbox,
+                "verify_policy": eff_verify_policy,
+                "verify_cmd": eff_verify_cmd or None,
+                "partner_slot": executor.partner_slot,
+                "partner_kind": partner_kind,
+                "partner_action": partner_action,
+                "bound_session_id_before": bound_session_id_before,
+                "requested_worker_session": worker_session,
+                "timeout_sec": eff_timeout,
+                "started_at": store.timestamp(),
+            }
+            panel.save_panel(state_root, panel_id, st)
+
+        batch = None
+        if owner_id:
+            launch = partner.record_launch(
+                state_root,
+                owner_id,
+                kind=partner_kind,
+                provider=executor.provider,
+                session_id=worker_session if partner_kind == "main" else None,
+                relay_run=str(run_path) if partner_kind == "main" else None,
+                consume_handoff=consume_handoff,
+                consume_backflow=consume_backflow,
+                backflow_ids=[n["id"] for n in partner_decision["pending_backflow"]] if consume_backflow else [],
+                slot=executor.partner_slot,
+            )
+            batch = launch.get("backflow_batch")
+
+    except Exception as exc:
+        with store.locked(pdir):
+            st = claimed()
+            st["status"] = "launch_failed"
+            st["execution"]["error"] = type(exc).__name__
+            panel.save_panel(state_root, panel_id, st)
+        raise
+    with store.locked(pdir):
+        st = claimed()
         st["status"] = "executing"
-        st["execution"] = {
-            "run_path": str(run_path),
-            "repo": str(target_repo),
-            "executor": executor.to_dict(),
-            "dispatch_mode": executor.dispatch_mode,
-            "delegate_model": executor.delegate_model,
-            "delegate_effort": executor.delegate_effort,
-            "delegate_fork_context": executor.delegate_fork_context,
-            "sandbox": eff_sandbox,
-            "verify_policy": eff_verify_policy,
-            "verify_cmd": eff_verify_cmd or None,
-            "partner_slot": executor.partner_slot,
-            "partner_kind": partner_kind,
-            "partner_action": partner_action,
-            "backflow_batch": batch,
-            "bound_session_id_before": bound_session_id_before,
-            "requested_worker_session": worker_session,
-            "timeout_sec": eff_timeout,
-            "started_at": store.timestamp(),
-        }
+        st["execution"]["backflow_batch"] = batch
         panel.save_panel(state_root, panel_id, st)
 
     detail = exec_backend.run_until_gate(run_path, timeout=eff_timeout, extra_env=executor.env)
@@ -881,6 +914,8 @@ def attach_panel(
 ) -> dict:
     """Attach to an already-initialized execution run without recreating it, wait for gate, and finalize audit."""
     st = panel.load_panel(state_root, panel_id)
+    if st["status"] == "launching":
+        raise ValueError("Execution launch still in progress")
     exec_meta = st.get("execution")
     if not isinstance(exec_meta, dict) or not exec_meta.get("run_path"):
         raise ValueError(f"Panel {panel_id!r} has no existing execution run to attach to. Run `relay pipeline execute` first.")
@@ -920,6 +955,8 @@ def audit_delegation(
 ) -> dict:
     """Inspect latest worker attempt stream and return structured subagent delegation audit for a panel."""
     st = panel.load_panel(state_root, panel_id)
+    if st["status"] == "launching":
+        raise ValueError("Execution launch still in progress")
     exec_meta = st.get("execution")
     if not isinstance(exec_meta, dict) or not exec_meta.get("run_path"):
         raise ValueError(f"Panel {panel_id!r} has no execution run. Run `relay pipeline execute` first.")
@@ -957,6 +994,27 @@ def audit_delegation(
         "dispatch_mode": executor.dispatch_mode,
         "subagent_audit": subagent_audit,
     }
+
+
+_PATCH_LIMITS = {"changes_patch": 40000, "incremental_patch": 20000}
+
+
+def _review_gap(detail):
+    diff = detail.get("diff") or {}
+    gaps = []
+    for name, limit in _PATCH_LIMITS.items():
+        part = diff.get(name) or {}
+        if name == "changes_patch" and part.get("text") is None:
+            gaps.append("missing changes_patch")
+        elif part.get("truncated") or len(part.get("text") or "") > limit:
+            gaps.append(name)
+    if not gaps:
+        return ""
+    sha = detail.get("locked_sha")
+    run_id = detail.get("id") or Path(detail.get("run") or "").name
+    return (f"truncated or unavailable: {', '.join(gaps)}. Manual review required. Read relay_get_diff "
+            f"with run_id={run_id} (mode full or incremental), follow next_cursor until exhausted "
+            f"and verify checkpoint_sha={sha} on every page. Stop on SHA change. Do not ACCEPT.")
 
 
 def _build_review_prompt(
@@ -1011,11 +1069,13 @@ def _build_review_prompt(
         "",
         "## Changes Patch (changes.patch)",
         "```diff",
-        changes_patch[:40000],
+        changes_patch[:_PATCH_LIMITS["changes_patch"]],
         "```",
     ])
+    if gap := _review_gap(detail):
+        lines.append(gap)
     if inc_patch.strip():
-        lines.extend(["", "## Incremental Patch (since prior checkpoint)", "```diff", inc_patch[:20000], "```"])
+        lines.extend(["", "## Incremental Patch (since prior checkpoint)", "```diff", inc_patch[:_PATCH_LIMITS["incremental_patch"]], "```"])
     lines.extend(["", f"## Required JSON Schema\n```json\n{schema_str}\n```"])
     return "\n".join(lines) + "\n"
 
@@ -1052,6 +1112,8 @@ def review_panel(
     if max_rounds <= 0:
         raise ValueError("max_rounds must be > 0")
     st, spec_data, spec_md = panel.verify_locked_spec(state_root, panel_id)
+    if st["status"] == "launching":
+        raise ValueError("Execution launch still in progress")
     exec_meta = st.get("execution")
     if not exec_meta or not exec_meta.get("run_path"):
         raise ValueError(f"Panel {panel_id!r} has no execution run. Run `relay pipeline execute` first.")
@@ -1129,6 +1191,7 @@ def review_panel(
                 "verification": vrec,
                 "pending_steering_count": detail.get("pending_steering_count", 0),
                 "unresolved_steering_count": detail.get("unresolved_steering_count", 0),
+                "coverage_gap": _review_gap(detail),
                 "reviewer_provider": reviewer.provider,
                 "dispatch_mode": executor.dispatch_mode,
                 "subagent_audit": exec_meta.get("subagent_audit"),
@@ -1205,7 +1268,10 @@ def review_panel(
         guard_note = None
 
         if effective_verdict == "ACCEPT":
-            if detail.get("unresolved_steering_count") or detail.get("pending_steering_count"):
+            if gap := _review_gap(detail):
+                effective_verdict = "ESCALATE"
+                guard_note = gap
+            elif detail.get("unresolved_steering_count") or detail.get("pending_steering_count"):
                 effective_verdict = "ESCALATE"
                 guard_note = (
                     f"Blocked ACCEPT due to user steering ({detail.get('pending_steering_count', 0)} queued, "

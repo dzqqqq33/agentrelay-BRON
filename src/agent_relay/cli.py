@@ -131,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("--action", choices=("PAUSE", "STOP"), default="PAUSE")
     p_cancel.add_argument("--grace", type=float, default=5.0)
     p_cancel.add_argument("--reason", default="Cancelled by user")
-    p_cancel.add_argument("--attempt-id", help="optional expected active attempt ID")
+    p_cancel.add_argument("--attempt-id", "--expected-attempt-id", help="optional expected active attempt ID")
     p_cancel.add_argument("--logical-only", action="store_true", help="stop dispatch without signalling live processes")
 
     # checkpoint / rollback / register-file / land / workspace / gc
@@ -190,6 +190,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr = vsub.add_parser("run")
     p_vr.add_argument("run", type=Path)
     p_vr.add_argument("verify_id")
+    p_vr.add_argument("--sha")
+    p_steer.add_argument("--expected-revision", type=int)
+    p_land.add_argument("--sync-timeout", type=float, default=300)
+    for command_parser in (p_post, p_cancel, p_steer, p_va, p_vw, p_vr):
+        command_parser.add_argument("--request-id")
 
     # helper
     p_hlp = sub.add_parser("helper", help="spawn, wait, inspect, land, or kill depth-1 subagent helpers")
@@ -326,6 +331,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_weights = sub.add_parser("weights", help="compute benchmark-driven capability weights and dynamic Lead assignment")
     wsub = p_weights.add_subparsers(dest="wop", required=True)
 
+    check = wsub.add_parser("check", help="check local benchmark freshness without network access")
+    source = check.add_mutually_exclusive_group()
+    source.add_argument("--profile", type=Path)
+    source.add_argument("--benchmarks", type=Path)
+    check.add_argument("--force", action="store_true")
+    check.add_argument("--json", dest="as_json", action="store_true")
+
     p_wcat = wsub.add_parser("categories", help="list the 6 standard capability focus categories")
     p_wcat.add_argument("--profile", type=Path, help="optional roles.toml/.json profile to preview per-category scores & weights")
     p_wcat.add_argument("--override", action="append", default=[], help="optional role overrides applied before preview")
@@ -387,6 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_nsub = nsub.add_parser("submit-r1", parents=[p_state_root], help="submit validated R1 JSON for a role (e.g. host)")
     p_nsub.add_argument("panel_id")
+    p_nsub.add_argument("--checked-by", help="independent checker of the submitted evidence")
     p_nsub.add_argument("--role", required=True)
     p_nsub.add_argument("--file", dest="json_file", type=Path, required=True)
     p_nsub.add_argument("--session-id")
@@ -401,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_nr2 = nsub.add_parser("challenge-r2", parents=[p_state_root], help="run or ingest Lead's Round-2 verification")
     p_nr2.add_argument("panel_id")
+    p_nr2.add_argument("--checked-by", help="independent checker of the submitted evidence")
     p_nr2.add_argument("--file", dest="response_file", type=Path, help="optional pre-built R2 JSON response")
 
     p_nres = nsub.add_parser("resolve-escalation", parents=[p_state_root], help="resolve an escalated panel")
@@ -483,6 +497,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help="run zero-API-key offline end-to-end demo")
     p_demo.add_argument("--keep", action="store_true", help="keep temporary demo repo/run directory after finish")
     return parser
+
+
+def _mark_output(data, *, notify=False):
+    if not data or not data.get("freshness"):
+        return
+    freshness = data["freshness"]
+    if notify and freshness["should_remind"]:
+        print(freshness["message"], file=sys.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    weights.check_benchmarks_freshness(data, today=freshness["today"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -733,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
                 unbaselined=args.unbaselined,
                 kill=args.kill,
                 grace=args.grace,
-                expected_sha=args.expected_sha,
+                expected_sha=args.expected_sha, request_id=args.request_id,
                 steer_dispositions=args.steer_disposition,
             )
             print(json.dumps(res, ensure_ascii=False))
@@ -749,10 +774,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "steer":
             if args.clear:
-                res = store.steer_clear(args.run, args.clear)
+                res = store.steer_clear(args.run, args.clear, request_id=args.request_id)
             else:
                 body = args.message if args.message is not None else store.read_body()
-                res = store.steer_add(args.run, body, resume=args.resume)
+                res = store.steer_add(args.run, body, resume=args.resume, expected_revision=args.expected_revision,
+                                      request_id=args.request_id)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -763,14 +789,14 @@ def main(argv: list[str] | None = None) -> int:
                 grace=args.grace,
                 body=args.reason,
                 expected_attempt_id=args.attempt_id,
-                hard_kill=not args.logical_only,
+                hard_kill=not args.logical_only, request_id=args.request_id,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "land":
             res = checkpoint.land(
-                args.run, commit_msg=args.commit_msg, sync_cmd=args.sync_cmd,
+                args.run, commit_msg=args.commit_msg, sync_cmd=args.sync_cmd, sync_timeout=args.sync_timeout,
                 do_clean=args.clean, dry_run=args.dry_run, retry_sync=args.retry_sync,
                 verify_cmd=args.verify_cmd, approve_reverify=args.approve_reverify,
                 skip_reverify=args.skip_reverify, skip_reverify_reason=args.skip_reverify_reason,
@@ -829,15 +855,17 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "verify":
             if args.vop == "approve":
-                res = store.verify_approve(args.run, args.verify_id, expected_sha=args.sha)
+                res = store.verify_approve(args.run, args.verify_id, expected_sha=args.sha, request_id=args.request_id)
                 if not args.no_run and res.get("changed"):
-                    res["run_result"] = runtime.run_verification(args.run, args.verify_id)
+                    res["run_result"] = runtime.run_verification(
+                        args.run, args.verify_id, expected_sha=args.sha,
+                        request_id=f"run:{args.request_id}" if args.request_id else None)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.vop == "waive":
-                res = store.verify_waive(args.run, args.verify_id, expected_sha=args.sha, reason=args.reason)
+                res = store.verify_waive(args.run, args.verify_id, expected_sha=args.sha, reason=args.reason, request_id=args.request_id)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.vop == "run":
-                res = runtime.run_verification(args.run, args.verify_id)
+                res = runtime.run_verification(args.run, args.verify_id, expected_sha=args.sha, request_id=args.request_id)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -991,13 +1019,25 @@ def main(argv: list[str] | None = None) -> int:
                     if rec is not None:
                         print("")
                         print(f"Benchmark focus applied: {rec['focus']} (snapshot={rec.get('snapshot_date') or '-'}, lead={rec['lead_role_id']})")
+                _mark_output(rec, notify=not args.as_json)
                 return 0
 
         if args.command == "weights":
+            if args.wop == "check":
+                path = roles.load_profile(args.profile).benchmarks.file if args.profile else args.benchmarks
+                doc = weights.load_benchmarks(path)
+                result = weights.check_benchmarks_freshness(doc, mark_checked=False, force=args.force)
+                if args.as_json:
+                    print(json.dumps(dict(result, source=doc["source"]), ensure_ascii=False))
+                else:
+                    print(result["message"] or f"as_of={result['as_of']} stale={result['stale']}")
+                _mark_output(dict(doc, freshness=result))
+                return 0
             if args.wop == "categories":
                 prof_for_cat = roles.load_profile(args.profile, overrides=args.override) if args.profile is not None else None
                 bpath = args.benchmarks or (prof_for_cat.benchmarks.file if prof_for_cat is not None else None)
                 doc = weights.load_benchmarks(bpath)
+                doc["freshness"] = weights.check_benchmarks_freshness(doc, mark_checked=False)
                 previews = None
                 if prof_for_cat is not None:
                     previews = {
@@ -1019,12 +1059,15 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     if previews is not None:
                         payload["previews"] = previews
+                    payload["freshness"] = doc["freshness"]
                     print(json.dumps(payload, ensure_ascii=False, indent=2))
                 else:
                     print(weights.format_categories_table(doc, previews=previews))
+                _mark_output(doc)
                 return 0
             if args.wop == "show":
                 doc = weights.load_benchmarks(args.benchmarks)
+                doc["freshness"] = weights.check_benchmarks_freshness(doc, mark_checked=False)
                 if args.as_json:
                     if args.model:
                         mk, entry = weights._lookup_model_entry(doc["models"], args.model)
@@ -1033,9 +1076,11 @@ def main(argv: list[str] | None = None) -> int:
                         payload = {"source": doc["source"], "meta": doc["meta"], "model": mk, "scores": entry}
                     else:
                         payload = doc
+                    payload["freshness"] = doc["freshness"]
                     print(json.dumps(payload, ensure_ascii=False, indent=2))
                 else:
                     print(weights.format_benchmarks_table(doc, focus=args.focus, model=args.model))
+                _mark_output(doc)
                 return 0
             if args.wop == "recommend":
                 if args.models:
@@ -1062,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(rec, ensure_ascii=False, indent=2))
                 else:
                     print(weights.format_recommendation_table(rec))
+                _mark_output(rec)
                 return 0
             if args.wop == "update":
                 res = weights.update_benchmarks(
@@ -1094,7 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
                     sroot,
                     args.panel_id,
                     role_id=args.role,
-                    json_file=args.json_file,
+                    json_file=args.json_file, checked_by=args.checked_by,
                     session_id=args.session_id,
                 )
             elif args.nop == "run-r1":
@@ -1103,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.nop == "arbitrate":
                 res = panel.arbitrate(sroot, args.panel_id, auto_r2=args.auto_r2)
             elif args.nop == "challenge-r2":
-                res = panel.challenge_r2(sroot, args.panel_id, response_file=args.response_file)
+                res = panel.challenge_r2(sroot, args.panel_id, response_file=args.response_file, checked_by=args.checked_by)
             elif args.nop == "resolve-escalation":
                 res = panel.resolve_escalation(
                     sroot,
@@ -1119,6 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 raise ValueError(f"Unknown panel subcommand: {args.nop}")
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            if args.nop == "init":
+                _mark_output(res.get("weight_recommendation"), notify=True)
             return 0
 
         if args.command == "pipeline":

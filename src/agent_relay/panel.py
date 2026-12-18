@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from . import partner, providers, roles, store, weights
 
+_R1_PHASES = ("collecting_r1", "ready_to_lock", "r2_challenge_required", "escalate_to_user")
 EVIDENCE_TYPES = ("code_line", "test_output", "math_proof", "experiment_metric", "inference")
 R1_REQUIRED_FIELDS = (
     "approach_id",
@@ -228,13 +229,25 @@ def validate_r2_payload(data: dict) -> dict:
     }
 
 
+def _attribute(items, role, checker):
+    # Only trusted callers can attest review. Ignore identities in model JSON.
+    if checker is not None:
+        checker = checker.strip()
+        if not checker or checker == role:
+            raise ValueError("An independent checker is required")
+    for ev in items:
+        ev.update(submitted_by=role, checked_by=checker if ev["verified"] else None)
+
+
 def is_verified_hard_evidence(ev: dict, hard_types: tuple[str, ...] | set[str]) -> bool:
-    """True iff evidence type is in hard_types, ref is non-empty, and verified is explicitly True."""
+    """Only independently checked claims can trigger a challenge."""
     return (
         isinstance(ev, dict)
         and ev.get("type") in hard_types
         and bool(str(ev.get("ref") or "").strip())
         and ev.get("verified") is True
+        and bool(ev.get("submitted_by") and ev.get("checked_by"))
+        and ev["checked_by"] != ev["submitted_by"]
     )
 
 
@@ -362,7 +375,7 @@ def init_panel(
         prof, weight_rec = weights.apply_focus_weights(
             prof,
             focus=focus,
-            benchmarks_path=benchmarks_path,
+            benchmarks_path=benchmarks_path, mark_checked=False,
         )
         if post_ov:
             prof = prof.apply_overrides(post_ov)
@@ -420,6 +433,7 @@ def submit_r1(
     json_file: Path | str | None = None,
     session_id: str | None = None,
     allow_verify_proposal: bool = True,
+    checked_by: str | None = None,
 ) -> dict:
     """Submit a validated R1 stance JSON for an analyst (used by host/manual roles or external runs)."""
     if payload is None and json_file is None:
@@ -433,11 +447,13 @@ def submit_r1(
     else:
         raw_data = payload
     clean = validate_r1_payload(raw_data)
+    _attribute(clean["evidence"], role_id, checked_by)
+    session_id = providers.validate_session_id(session_id) if session_id else None
 
     pdir = panel_dir(state_root, panel_id)
     with store.locked(pdir):
         st = load_panel(state_root, panel_id)
-        if st["status"] in ("spec_locked", "executing", "in_review", "accepted", "completed"):
+        if st.get("spec") or st["status"] not in _R1_PHASES:
             raise ValueError(f"Panel {panel_id!r} is already {st['status']}; cannot modify R1 submissions")
         prof = roles.WorkflowProfile.from_dict(st["profile"])
         analyst = next((a for a in prof.analysts if a.role_id == role_id), None)
@@ -446,11 +462,12 @@ def submit_r1(
             raise ValueError(f"Unknown analyst role_id {role_id!r}. Valid analysts: {valid}")
 
         out_path = pdir / "r1" / f"{_safe_role_filename(role_id)}.json"
+        st.update(status="collecting_r1", arbitration=None)
         # Fail closed if interrupted while replacing a previously trusted submission.
         previous = st["r1_submissions"].get(role_id)
         if not allow_verify_proposal and previous and previous.get("allow_verify_proposal", True):
             previous["allow_verify_proposal"] = False
-            save_panel(state_root, panel_id, st)
+        save_panel(state_root, panel_id, st)
         store.atomic_write(out_path, json.dumps(clean, ensure_ascii=False, indent=2) + "\n")
         norm_weights = prof.normalized_weights()
         st["r1_submissions"][role_id] = {
@@ -462,7 +479,9 @@ def submit_r1(
             "normalized_weight": round(norm_weights[role_id], 6),
             "authority": analyst.authority,
             "partner_slot": analyst.partner_slot,
-            "session_id": providers.validate_session_id(session_id) if session_id else None,
+            "session_id": session_id,
+            "submitted_by": role_id, "checked_by": checked_by,
+            "submission_digest": hashlib.sha256(json.dumps(clean, sort_keys=True).encode()).hexdigest(),
             "submitted_at": store.timestamp(),
             "path": str(out_path),
             "approach_id": clean["approach_id"],
@@ -522,7 +541,7 @@ def run_r1(
     """Run all (or selected) non-host analysts in parallel under strict blind isolation."""
     pdir = panel_dir(state_root, panel_id)
     st = load_panel(state_root, panel_id)
-    if st["status"] in ("spec_locked", "executing", "in_review", "accepted", "completed"):
+    if st.get("spec") or st["status"] not in _R1_PHASES:
         raise ValueError(f"Panel {panel_id!r} is already {st['status']}; cannot re-run R1")
     prof = roles.WorkflowProfile.from_dict(st["profile"])
     brief_text = (pdir / "brief.md").read_text(encoding="utf-8").strip()
@@ -617,9 +636,18 @@ def run_r1(
                 errors[analyst.role_id] = str(exc)
 
     with store.locked(pdir):
+        original = st
         st = load_panel(state_root, panel_id)
+        if st.get("spec") or st["status"] != original["status"] or any(
+            st["r1_submissions"].get(rid) != original["r1_submissions"].get(rid) for rid in results
+        ):
+            raise ValueError("Panel changed during R1")
+        if results:
+            st.update(status="collecting_r1", arbitration=None)
+            save_panel(state_root, panel_id, st)
         norm_weights = prof.normalized_weights()
         for rid, item in results.items():
+            _attribute(item["payload"]["evidence"], rid, None)
             analyst = item["role"]
             out_path = pdir / "r1" / f"{_safe_role_filename(rid)}.json"
             store.atomic_write(out_path, json.dumps(item["payload"], ensure_ascii=False, indent=2) + "\n")
@@ -633,6 +661,7 @@ def run_r1(
                 "authority": analyst.authority,
                 "partner_slot": analyst.partner_slot,
                 "session_id": item["session_id"],
+                "submitted_by": rid, "checked_by": None,
                 "partner_action": (item["partner_decision"] or {}).get("action"),
                 "submitted_at": store.timestamp(),
                 "path": str(out_path),
@@ -669,6 +698,10 @@ def _load_all_r1(state_root: Path, panel_id: str, st: dict, prof: roles.Workflow
         sub_meta = st["r1_submissions"][a.role_id]
         raw = json.loads(Path(sub_meta["path"]).read_text(encoding="utf-8"))
         loaded[a.role_id] = validate_r1_payload(raw)
+        checker = sub_meta.get("checked_by")
+        if checker and hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest() != sub_meta.get("submission_digest"):
+            raise ValueError("Checked submission changed")
+        _attribute(loaded[a.role_id]["evidence"], a.role_id, checker)
     return loaded
 
 
@@ -785,6 +818,7 @@ def _select_verify_cmd(panel_state: dict, r1_map: dict[str, dict], preferred_rol
 def _write_arbitration(state_root: Path, panel_id: str, st: dict, arb: dict) -> dict:
     pdir = panel_dir(state_root, panel_id)
     arb["updated_at"] = store.timestamp()
+    arb["arbitration_id"] = uuid4().hex
     store.atomic_write(pdir / "arbitration.json", json.dumps(arb, ensure_ascii=False, indent=2) + "\n")
     store.atomic_write(pdir / "arbitration.md", _render_arbitration_md(arb))
     st["status"] = arb["status"]
@@ -805,7 +839,7 @@ def arbitrate(state_root: Path, panel_id: str, *, auto_r2: bool = False) -> dict
     pdir = panel_dir(state_root, panel_id)
     with store.locked(pdir):
         st = load_panel(state_root, panel_id)
-        if st["status"] in ("spec_locked", "executing", "in_review", "accepted", "completed"):
+        if st.get("spec") or st["status"] not in _R1_PHASES:
             raise ValueError(f"Panel {panel_id!r} is already {st['status']}")
         prof = roles.WorkflowProfile.from_dict(st["profile"])
         policy = prof.arbitration
@@ -997,32 +1031,42 @@ def arbitrate(state_root: Path, panel_id: str, *, auto_r2: bool = False) -> dict
     return arb_written
 
 
+def _challenge_digest(arb, submissions):
+    return hashlib.sha256(json.dumps([arb, submissions], sort_keys=True).encode()).hexdigest()
+
+
 def challenge_r2(
     state_root: Path,
     panel_id: str,
     *,
     response_file: Path | str | None = None,
     response_payload: dict | None = None,
+    checked_by: str | None = None,
 ) -> dict:
     """Run (or ingest) the Lead's Round-2 verification response to verified hard evidence."""
+    if checked_by and response_payload is None and response_file is None:
+        raise ValueError("Cannot attest an unseen response")
     pdir = panel_dir(state_root, panel_id)
-    st = load_panel(state_root, panel_id)
-    if st["status"] != "r2_challenge_required":
-        raise ValueError(
-            f"Panel {panel_id!r} status is {st['status']!r}; expected 'r2_challenge_required'"
-        )
-    arb_path = pdir / "arbitration.json"
-    if not arb_path.is_file():
-        raise FileNotFoundError(f"Missing arbitration.json for panel {panel_id!r}")
-    arb = json.loads(arb_path.read_text(encoding="utf-8"))
-    prof = roles.WorkflowProfile.from_dict(st["profile"])
-    policy = prof.arbitration
-    hard_types = set(policy.hard_evidence_types)
-    r1_map = _load_all_r1(state_root, panel_id, st, prof)
+    with store.locked(pdir):
+        st = load_panel(state_root, panel_id)
+        if st["status"] != "r2_challenge_required":
+            raise ValueError(
+                f"Panel {panel_id!r} status is {st['status']!r}; expected 'r2_challenge_required'"
+            )
+        arb_path = pdir / "arbitration.json"
+        if not arb_path.is_file():
+            raise FileNotFoundError(f"Missing arbitration.json for panel {panel_id!r}")
+        arb = json.loads(arb_path.read_text(encoding="utf-8"))
+        prof = roles.WorkflowProfile.from_dict(st["profile"])
+        policy = prof.arbitration
+        hard_types = set(policy.hard_evidence_types)
+        r1_map = _load_all_r1(state_root, panel_id, st, prof)
+
+        inputs = _challenge_digest(arb, r1_map)
 
     target_role_id = arb.get("target_role_id") or prof.lead_analyst.role_id
     target_role = prof.get_role(target_role_id)
-    challenge_id = f"r2-{len(st.get('r2_challenges', [])) + 1}"
+    challenge_id = f"r2-{uuid4().hex}"
     prompt = arb.get("r2_challenge_prompt") or ""
 
     r2_session_id = None
@@ -1061,6 +1105,7 @@ def challenge_r2(
         parsed = providers.extract_json_object(res.final_text, required_fields=R2_REQUIRED_FIELDS)
         r2_resp = validate_r2_payload(parsed)
 
+    _attribute(r2_resp["counter_evidence"], target_role_id, checked_by)
     verified_counter = [
         ev for ev in r2_resp["counter_evidence"] if is_verified_hard_evidence(ev, hard_types)
     ]
@@ -1131,10 +1176,14 @@ def challenge_r2(
         "outcome_decision": arb["decision"],
     }
     r2_file = pdir / "r2" / f"{challenge_id}.json"
-    store.atomic_write(r2_file, json.dumps(r2_record, ensure_ascii=False, indent=2) + "\n")
-
     with store.locked(pdir):
         st = load_panel(state_root, panel_id)
+        if st["status"] != "r2_challenge_required" or st.get("spec"):
+            raise ValueError("Panel phase changed during R2")
+        current = json.loads(arb_path.read_text(encoding="utf-8"))
+        if inputs != _challenge_digest(current, _load_all_r1(state_root, panel_id, st, prof)):
+            raise ValueError("Panel inputs changed during R2")
+        store.atomic_write(r2_file, json.dumps(r2_record, ensure_ascii=False, indent=2) + "\n")
         st.setdefault("r2_challenges", []).append({
             "challenge_id": challenge_id,
             "path": str(r2_file),
@@ -1363,6 +1412,6 @@ def verify_locked_spec(state_root: Path, panel_id: str, *, reader=None) -> tuple
             f"embedded={str(embedded)[:12]}, computed={actual[:12]}"
         )
     spec_md = reader(spec_md_path)
-    if expected not in spec_md:
-        raise ValueError(f"Spec digest {expected[:12]} missing from spec.md for panel {panel_id!r}")
+    if spec_data.get("panel_id") != panel_id or spec_md != _render_spec_md(spec_data):
+        raise ValueError("Rendered spec.md does not match the locked specification")
     return st, spec_data, spec_md

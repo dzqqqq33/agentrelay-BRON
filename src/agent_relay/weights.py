@@ -1,5 +1,6 @@
 """Benchmark-driven capability weighting (6 dimensions, temperature Softmax, bounded simplex, dynamic Lead)."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import os
 import json
 import math
 from pathlib import Path
@@ -169,6 +170,8 @@ def _validate_benchmark_doc(raw: dict, *, source_label: str) -> dict:
     if not isinstance(raw, dict):
         raise ValueError(f"Benchmark config ({source_label}) must be a mapping")
     meta = dict(raw.get("meta") or {})
+    if not meta.get("snapshot_date") and meta.get("as_of"):
+        meta["snapshot_date"] = meta["as_of"]
     defaults_in = raw.get("defaults") or {}
     defaults = {
         "focus": str(defaults_in.get("focus") or "overall").strip().lower(),
@@ -224,6 +227,95 @@ def _validate_benchmark_doc(raw: dict, *, source_label: str) -> dict:
         "categories": categories,
         "models": models_clean,
     }
+
+
+def _stamp_file(override) -> Path:
+    configured = override or os.environ.get("RELAY_FRESHNESS_STAMP") or os.environ.get("RELAY_MOD_FRESHNESS_STAMP")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    stamp = Path(configured).expanduser() if configured else cache / "agent-relay/weights_freshness.json"
+
+    # Check the resolved parent before creating either directories or a lock.
+    stamp = stamp.parent.resolve() / stamp.name
+    for parent in stamp.parents:
+        if (parent.name == ".git" or os.path.lexists(parent / ".git")
+                or ((parent / "HEAD").is_file() and (parent / "objects").is_dir())):
+            raise ValueError("Stamp inside a Git repository")
+    if stamp.is_symlink() or (stamp.exists() and not stamp.is_file()):
+        raise ValueError("Unsafe freshness stamp")
+    return stamp
+
+
+def _first_check(key: str, day: str, stamp_path, mark_checked: bool) -> bool:
+    """A missing or unavailable cache must never suppress a stale snapshot warning."""
+    try:
+        stamp = _stamp_file(stamp_path)
+        if str(stamp) == key:
+            return True
+
+        def read_entries():
+            try:
+                entries = json.loads(stamp.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                return {}
+            return entries if isinstance(entries, dict) else {}
+
+        def checked(entries):
+            item = entries.get(key)
+            return isinstance(item, dict) and item.get("last_checked_date") == day
+
+        if checked(read_entries()):
+            return False
+        if mark_checked:
+            lock = stamp.with_name(stamp.name + ".lock")
+            if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+                return True
+            with store.locked(stamp.parent, name=lock.name, nonblocking=True):
+                entries = read_entries()
+                if checked(entries):
+                    return False
+                entries[key] = {"last_checked_date": day}
+                store.atomic_write(stamp, json.dumps(entries, ensure_ascii=False) + "\n")
+    except (OSError, ValueError, RuntimeError, TypeError):
+        pass
+    return True
+
+
+def check_benchmarks_freshness(bench_or_meta, *, benchmarks_path=None, today=None,
+                               stamp_path=None, mark_checked=True, force=False) -> dict:
+    """Compare the local snapshot date with the local calendar day, without network I/O."""
+    meta = bench_or_meta.get("meta", bench_or_meta)
+    as_of = str(meta.get("snapshot_date") or meta.get("as_of") or "unknown").strip() or "unknown"
+    day = today if today is not None else date.today()
+    if isinstance(day, datetime):
+        day = day.date()
+    if isinstance(day, str):
+        day = date.fromisoformat(day)
+    try:
+        snapshot = date.fromisoformat(as_of)
+        if snapshot.isoformat() != as_of:
+            raise ValueError("Expected YYYY-MM-DD")
+        age = (day - snapshot).days
+    except ValueError:
+        age = None
+    stale = age is None or age > 0
+    reason = "invalid_or_unknown_as_of" if age is None else ("outdated" if stale else "fresh")
+    path = benchmarks_path or bench_or_meta.get("path") or bench_or_meta.get("benchmarks_source") or bench_or_meta.get("source")
+    key = str(Path(path).expanduser().resolve()) if path and path != "builtin" else str(path or "<metadata>")
+    first = _first_check(key, day.isoformat(), stamp_path, mark_checked) or force
+    remind = stale and first
+    message = ""
+    if remind:
+        status = "unknown date" if age is None else f"as_of={as_of}, {age} days old"
+        message = (f"Offline fallback: using local benchmark snapshot ({status}). "
+                   "Refresh with relay weights update --from-json <patch.json> --output <path>")
+    return dict(as_of=as_of, today=day.isoformat(), age_days=age, stale=stale, reason=reason,
+                first_run_today=first, should_remind=remind, offline_fallback=stale, message=message)
+
+
+def _with_reminder(lines, freshness):
+    if freshness and freshness["should_remind"]:
+        lines.append(freshness["message"])
+    return "\n".join(lines)
 
 
 def load_benchmarks(path: Path | str | None = None) -> dict:
@@ -353,6 +445,7 @@ def recommend_weights(
     temperature: float | None = None,
     min_weight: float | None = None,
     max_weight: float | None = None,
+    mark_checked: bool = False,
 ) -> dict:
     """Compute Softmax benchmark weights, dynamic Lead assignment, and ready-to-use CLI overrides."""
     if not analysts:
@@ -434,6 +527,7 @@ def recommend_weights(
         "categories": cats,
         "snapshot_date": doc["meta"].get("snapshot_date"),
         "benchmarks_source": doc["source"],
+        "freshness": check_benchmarks_freshness(doc, mark_checked=mark_checked),
         "temperature": eff_t,
         "min_weight": applied_min,
         "max_weight": applied_max,
@@ -454,6 +548,7 @@ def recommend_for_models(
     temperature: float | None = None,
     min_weight: float | None = None,
     max_weight: float | None = None,
+    mark_checked: bool = False,
 ) -> dict:
     """Convenience helper to compute recommendations directly from a list of model names."""
     specs = []
@@ -479,7 +574,7 @@ def recommend_for_models(
         benchmarks_path=benchmarks_path,
         temperature=temperature,
         min_weight=min_weight,
-        max_weight=max_weight,
+        max_weight=max_weight, mark_checked=mark_checked,
     )
 
 
@@ -491,6 +586,7 @@ def apply_focus_weights(
     temperature: float | None = None,
     min_weight: float | None = None,
     max_weight: float | None = None,
+    mark_checked: bool = False,
 ) -> tuple[roles.WorkflowProfile, dict]:
     """Compute benchmark weights for profile.analysts and return (updated_profile, recommendation)."""
     eff_focus = focus or profile.benchmarks.default_focus or "overall"
@@ -505,7 +601,7 @@ def apply_focus_weights(
         benchmarks_path=eff_bpath,
         temperature=eff_t,
         min_weight=eff_lo,
-        max_weight=eff_hi,
+        max_weight=eff_hi, mark_checked=mark_checked,
     )
     updated = profile.apply_overrides(rec["overrides"])
     return updated, rec
@@ -679,7 +775,7 @@ def format_categories_table(doc: dict, *, previews: dict[str, dict] | None = Non
             lines.append(f"{cat:<14} {desc}")
     lines.append("")
     lines.append("Combine categories with commas, e.g. `--focus writing,long_context`.")
-    return "\n".join(lines)
+    return _with_reminder(lines, doc.get("freshness") or check_benchmarks_freshness(doc, mark_checked=False))
 
 
 def format_benchmarks_table(doc: dict, *, focus: str | None = None, model: str | None = None) -> str:
@@ -707,7 +803,7 @@ def format_benchmarks_table(doc: dict, *, focus: str | None = None, model: str |
             for c in cats
         )
         lines.append(f"{mname:<22} {str(entry.get('provider') or '-'):<10} {scores_s}")
-    return "\n".join(lines)
+    return _with_reminder(lines, doc.get("freshness") or check_benchmarks_freshness(doc, mark_checked=False))
 
 
 def format_recommendation_table(rec: dict) -> str:
@@ -734,4 +830,4 @@ def format_recommendation_table(rec: dict) -> str:
     lines.append("")
     lines.append("CLI overrides:")
     lines.append("  " + " ".join(f"--override {ov}" for ov in rec["overrides"]))
-    return "\n".join(lines)
+    return _with_reminder(lines, rec.get("freshness"))

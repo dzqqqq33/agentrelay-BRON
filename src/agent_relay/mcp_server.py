@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from collections import OrderedDict
+import time
+import hashlib
 import json
 import math
 import os
@@ -10,6 +13,8 @@ from pathlib import Path
 import re
 import stat
 import sys
+from copy import deepcopy
+from . import verification
 from typing import BinaryIO, Callable
 from uuid import uuid4
 
@@ -33,6 +38,7 @@ class Context:
     root: Path
     role: str
     run_id: str | None
+    pages: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
 
 
 @contextmanager
@@ -72,7 +78,8 @@ def safe(root: Path, path: Path) -> Path:
     return path
 
 
-def read_text(root: Path, path: Path, limit: int = MAX_RESPONSE) -> str:
+@contextmanager
+def _open_regular(root, path):
     """Walk directory descriptors so renames cannot turn a checked parent into a link."""
     safe(root, path)
     flags = os.O_RDONLY | os.O_NOFOLLOW
@@ -85,12 +92,21 @@ def read_text(root: Path, path: Path, limit: int = MAX_RESPONSE) -> str:
         with os.fdopen(os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise PermissionError("Expected a regular file")
-            data = stream.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("State file too large")
-            return data.decode("utf-8")
+            yield stream
     finally:
         os.close(parent)
+
+
+def _read_text(stream, limit):
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("State file too large")
+    return data.decode("utf-8")
+
+
+def read_text(root: Path, path: Path, limit: int = MAX_RESPONSE) -> str:
+    with _open_regular(root, path) as stream:
+        return _read_text(stream, limit)
 
 
 def obj(properties: dict, required=()) -> dict:
@@ -178,8 +194,11 @@ def _allowed(ctx: Context, scope: str, run_id=None, spec: ToolSpec | None = None
     return spec is None or ctx.role in spec.roles
 
 
-def _describe(spec: ToolSpec) -> dict:
-    return {"name": spec.name, "description": spec.description, "inputSchema": spec.schema,
+def _describe(spec: ToolSpec, role: str) -> dict:
+    schema = deepcopy(spec.schema)
+    if spec.name == "relay_post" and role in POST_KINDS:
+        schema["properties"].update(actor=_enum(role), kind=_enum(*POST_KINDS[role]))
+    return {"name": spec.name, "description": spec.description, "inputSchema": schema,
             "annotations": {"readOnlyHint": not spec.write, "destructiveHint": spec.write}}
 
 
@@ -204,7 +223,7 @@ def _secret_values() -> tuple[str, ...]:
 
 
 def _clean(text: str, secrets=None) -> str:
-    text = config.redact_secrets(text)
+    text = verification.redact(text)
     text = _CREDENTIAL.sub("[REDACTED]", text)
     text = _ASSIGNMENT.sub("[REDACTED]", text)
     for secret in _secret_values() if secrets is None else secrets:
@@ -242,15 +261,52 @@ def _tool_result(ctx: Context, spec: ToolSpec, args) -> dict:
         if spec.write and ctx.role in POST_KINDS:
             if args.get("actor") != ctx.role or args.get("kind") not in POST_KINDS[ctx.role]:
                 raise PermissionError("Event not authorized for this role")
-        result = redact(spec.handler(ctx, args))
+        result = spec.handler(ctx, args)
+        # Already filtered before slicing. Filtering a fragment again can corrupt JSON or its cursor.
+        if "next_cursor" in result and spec.name in ("relay_get_status", "relay_get_diff"):
+            field = "detail" if spec.name == "relay_get_status" else "diff"
+            chunk = result.pop(field)
+            result = redact(result)
+            result[field] = chunk
+        else:
+            result = redact(result)
     except Exception as exc:
         failed = True
-        message = "Relay operation failed"
-        if isinstance(exc, (ValueError, PermissionError)) and not getattr(exc, "errno", None):
-            message = _PATH.sub("[path]", _clean(str(exc)))[:1024] or message
-        result = {"error": message}
+        result = _failure(ctx, args, exc)
+    summary = result["error"] if failed else spec.name + " completed"
     return {"isError": failed, "structuredContent": result,
-            "content": [{"type": "text", "text": _json(result)}]}
+            "content": [{"type": "text", "text": summary}]}
+
+
+def _failure(ctx, args, exc):
+    code, field, revision = "OPERATION_FAILED", None, None
+    message = "Relay operation failed"
+    action = "Inspect the current state before retrying"
+    if isinstance(exc, PermissionError):
+        code, message, action = "FORBIDDEN", "Operation not available in this context", "Stay within the assigned role and run"
+    elif isinstance(exc, ValueError) and not isinstance(exc, (json.JSONDecodeError, UnicodeError)):
+        message = _PATH.sub("[path]", _clean(str(exc)))[:512] or message
+        message = re.sub(r"--([a-z][a-z-]*)", lambda m: m[1].replace("-", "_"), message)
+        match = re.search(r"arguments[.]([a-zA-Z0-9_]+)", message)
+        field = getattr(exc, "field", match[1] if match else None)
+        code = getattr(exc, "code", "INVALID_ARGUMENT" if field else "GATE_REJECTED")
+        if field in ("expected_sha", "sha"):
+            action = "Copy the full 40 or 64 hex checkpoint_sha from relay_get_status"
+            if isinstance(args, dict) and "sha" in args:
+                field = "sha"
+        elif code == "IDEMPOTENCY_CONFLICT":
+            action = "Reuse the original parameters or use a new request_id for a new operation"
+        elif code in ("ATTEMPT_MISMATCH", "STALE_REVISION", "REQUEST_IN_PROGRESS"):
+            action = "Read relay_get_status and reconcile the last operation"
+        elif field:
+            action = "Correct the field using the published input schema"
+    if code != "FORBIDDEN" and isinstance(args, dict) and args.get("run_id"):
+        try:
+            revision = _read_run(ctx, args["run_id"])[1]["events"][-1]["seq"]
+        except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
+            pass
+    return dict(error=message, code=code, field=field, current_revision=revision,
+                retryable=code == "REQUEST_IN_PROGRESS", next_action=action)
 
 
 def _resource_allowed(ctx: Context, uri: str) -> bool:
@@ -272,7 +328,7 @@ class _MethodNotFound(Exception):
 
 class Session:
     def __init__(self, ctx: Context):
-        self.ctx = ctx
+        self.ctx = replace(ctx, pages=OrderedDict())
         self.phase = "new"
 
     def dispatch(self, request):
@@ -289,8 +345,6 @@ class Session:
                 self.phase = "ready"
             return None
         rid = request["id"]
-        if isinstance(rid, str):
-            rid = _clean(rid)
         if not valid_params:
             return _error(rid, -32602, "Invalid params")
         try:
@@ -315,16 +369,28 @@ class Session:
                     or not all(isinstance(client.get(k), str) for k in ("name", "version"))):
                 raise ValueError
             self.phase = "starting"
-            return {"protocolVersion": version if version in VERSIONS else VERSIONS[-1],
-                    "serverInfo": {"name": "agent-relay", "version": __version__},
-                    "capabilities": {"tools": {"listChanged": False},
-                                     "resources": {"listChanged": False, "subscribe": False}}}
+            result = {
+                "protocolVersion": version if version in VERSIONS else VERSIONS[-1],
+                "serverInfo": {"name": "agent-relay", "version": __version__},
+                "capabilities": {"tools": {"listChanged": False},
+                                 "resources": {"listChanged": False, "subscribe": False}},
+            }
+            if ctx.role != "readonly":
+                scope = "已绑定单板" if ctx.run_id else "未绑定 --run，可跨板操作"
+                rights = ("可代录 user、取消任务 (cancel) 和合入代码 (land)"
+                          if ctx.role == "operator" else "可按本角色提交事件并推进任务")
+                result["instructions"] = (
+                    f"风险提醒：当前 {ctx.role} 可写，{scope}，{rights}。"
+                    "写入前请向用户确认是否改用 --readonly。"
+                    "仅需接力时可用 --role worker 或 --role reviewer 并绑定 --run <UUID>。"
+                )
+            return result
         if method not in ("tools/list", "tools/call", "resources/list", "resources/read"):
             raise _MethodNotFound
         if self.phase != "ready" or "cursor" in params:
             raise ValueError
         if method == "tools/list":
-            return {"tools": [_describe(t) for t in TOOLS.values() if _allowed(ctx, t.scope, spec=t)]}
+            return {"tools": [_describe(t, ctx.role) for t in TOOLS.values() if _allowed(ctx, t.scope, spec=t)]}
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or name not in TOOLS:
@@ -493,7 +559,7 @@ _TEXT = _string()
 _ID = _string(256, r"^[A-Za-z0-9_@-][A-Za-z0-9_.@:-]*$")
 _PID = _string(128, r"^[a-zA-Z0-9._-]+$")
 _UUID = _string(36, RUN_ID_RE.pattern.replace("a-f", "a-fA-F"))
-_SHA = _string(64, r"^[0-9a-fA-F]{7,64}$")
+_SHA = _string(64, r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _REV = dict(type="integer", minimum=1, maximum=2**53 - 1)
 _RUN = {"run_id": _UUID}
 _PANEL = {"panel_id": _PID}
@@ -533,9 +599,11 @@ def _workspace_path(value):
     return safe(Path(path.anchor), path)
 
 
-def _read_run(ctx, rid, *, closing=False):
+def _read_run(ctx, rid, raw=None, *, closing=False):
     run = _run_dir(ctx, rid)
-    state = json.loads(read_text(ctx.root, run / "state.json"))
+    if raw is None:
+        raw = read_text(ctx.root, run / "state.json", limit=64 * MAX_REQUEST)
+    state = json.loads(raw, parse_constant=_reject_constant)
     if state["id"] != rid:
         raise PermissionError("Mismatched run")
     store._normalize_steering(state)
@@ -610,8 +678,11 @@ def _ids(ctx, kind, filename):
             continue
         if kind == "panels" and not re.fullmatch(_PID["pattern"], key):
             continue
-        if safe(ctx.root, base / key / filename).is_file():
-            yield key
+        try:
+            if safe(ctx.root, base / key / filename).is_file():
+                yield key
+        except OSError:
+            continue
 
 
 @tool("relay_list_runs", "List visible runs, optionally including inactive runs.",
@@ -619,14 +690,26 @@ def _ids(ctx, kind, filename):
 def _list_runs(ctx, args):
     runs = []
     for rid in _ids(ctx, "runs", "state.json"):
-        run, _ = _read_run(ctx, rid)
-        info = _run_summary(observe.run_summary_light(run))
-        if info["id"] != rid:
-            raise PermissionError("Mismatched run")
-        active = info["workspace"].get("lifecycle") in ("active", "accepted", "stopped")
-        if active or info["next"] != "closed" or args.get("include_all"):
-            runs.append(info)
-    return {"runs": sorted(runs, key=lambda r: r["last_time"], reverse=True)}
+        try:
+            _, state = _read_run(ctx, rid)
+            info = _summary(state)
+            _json(info).encode()
+            active = info["workspace"].get("lifecycle") in ("active", "accepted", "stopped")
+            if active or info["next"] != "closed" or args.get("include_all"):
+                runs.append(info)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+            continue
+    return {"runs": sorted(runs, key=lambda r: str(r["last_time"]), reverse=True)}
+
+
+def _summary(state):
+    result = _run_summary(state)
+    last = state["events"][-1]
+    if type(last["seq"]) is not int or not isinstance(last["time"], str):
+        raise ValueError("Invalid event metadata")
+    result.update(revision=last["seq"], last_seq=last["seq"], last_kind=last["kind"],
+                  last_actor=last["actor"], last_time=last["time"], brief=state["events"][0]["body"][:80])
+    return result
 
 
 def _event(event):
@@ -660,30 +743,105 @@ def _locked_checkpoint(state):
     return None, checkpoints[-1] if checkpoints else None
 
 
-@tool("relay_get_status", "Inspect the current turn, recent board events, steering and verification gates.",
-      obj({**_RUN, "tail": dict(type="integer", minimum=0, maximum=100)}, ("run_id",)))
+_PAGE = dict(cursor=_string(128), max_bytes=dict(type="integer", minimum=4, maximum=65536))
+
+
+_CACHE_BYTES = 32 * MAX_REQUEST
+_CACHE_TTL = 60
+
+
+def _fingerprint(stream):
+    st = os.fstat(stream.fileno())
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _snapshot(ctx, path, identity, build):
+    """Always re-open without following links. Cache only projected, redacted pages."""
+    now = time.monotonic()
+    cache = ctx.pages
+    for key, (expires, _, _) in list(cache.items()):
+        if expires <= now:
+            del cache[key]
+    with _open_regular(ctx.root, path) as stream:
+        fingerprint = _fingerprint(stream)
+        key = (str(path), identity, fingerprint)
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key][2]
+        meta, text, redacted = build(_read_text(stream, 64 * MAX_REQUEST))
+        if fingerprint != _fingerprint(stream):
+            raise store.ConflictError("File changed while paging", code="STALE_CURSOR", field="cursor")
+    raw = text.encode()
+    digest = hashlib.sha256(_json(key).encode())
+    digest.update(raw)
+    value = (meta, raw, digest.hexdigest()[:24], redacted)
+    size = len(raw) + len(_json(meta).encode())
+    if size <= _CACHE_BYTES:
+        while cache and (len(cache) >= 16 or sum(v[1] for v in cache.values()) + size > _CACHE_BYTES):
+            cache.popitem(last=False)
+        cache[key] = (now + _CACHE_TTL, size, value)
+    return value
+
+
+def _page(args, name, snapshot):
+    meta, raw, tag, redacted = snapshot
+    start = 0
+    if "cursor" in args:
+        token, _, offset = args["cursor"].partition(":")
+        if token != tag or not offset.isascii() or not offset.isdigit() or int(offset) >= len(raw):
+            raise store.ConflictError("Restart paging this snapshot", code="STALE_CURSOR", field="cursor")
+        start = int(offset)
+        if raw[start] & 0xc0 == 0x80:
+            raise ValueError("Invalid arguments.cursor")
+    chunk = raw[start:start + args.get("max_bytes", 12288)].decode(errors="ignore")
+    end = start + len(chunk.encode())
+    return {**meta, name: chunk, "truncated": end < len(raw), "redacted": redacted,
+            "next_cursor": f"{tag}:{end}" if end < len(raw) else None}
+
+
+@tool("relay_get_status", "Turn, active attempt_id, counts and recent previews. Use detail for paged JSON text.",
+      obj({**_RUN, "tail": dict(type="integer", minimum=0, maximum=100),
+           "detail": _enum("events", "steering", "verifications"), **_PAGE}, ("run_id",)))
 def _status(ctx, args):
-    _, state = _read_run(ctx, args["run_id"])
+    rid = args["run_id"]
+    if "detail" in args:
+        section = args["detail"]
+
+        def build(raw):
+            _, state = _read_run(ctx, rid, raw)
+            project = {"events": _event, "steering": _steering, "verifications": _verification}[section]
+            items = [project(item) for item in state.get(section, [])]
+            cleaned = redact(items)
+            return redact(_status_meta(state)), _json(cleaned), cleaned != items
+
+        path = _run_dir(ctx, rid) / "state.json"
+        return _page(args, "detail", _snapshot(ctx, path, (rid, section), build))
+    if "cursor" in args or "max_bytes" in args:
+        raise ValueError("Paging requires arguments.detail")
+    _, state = _read_run(ctx, rid)
     tail = args.get("tail", 10)
-    result = _run_summary(state)
+    result = _status_meta(state)
+    result["events"] = [dict(_fields(e, "seq time actor kind checkpoint_sha"), preview=_clean(e["body"])[:120])
+                        for e in state["events"][-tail:]] if tail else []
+    return result
+
+
+def _status_meta(state):
+    result = _summary(state)
     locked, cp = _locked_checkpoint(state)
-    latest = state["events"][-1]
-    config_info = state.get("verify_config") or {}
-    attempt = (state.get("attempts") or [{}])[-1]
-    unresolved = store.unresolved_steering(state)
-    result.update(revision=latest["seq"], last_seq=latest["seq"], last_kind=latest["kind"],
-                  last_actor=latest["actor"], last_time=latest["time"], locked_sha=locked,
-                  brief=state["events"][0]["body"][:80],
-                  latest_checkpoint=_fields(cp or {}, "rev commit created_at"),
-                  latest_attempt=_fields(attempt, "status started_at finished_at exit_code provider"),
-                  events=[_event(e) for e in state["events"][-tail:]] if tail else [],
-                  steering=[_steering(s) for s in state.get("steering", [])],
+    active = store.active_attempts(state)
+    attempts = state.get("attempts") or [{}]
+    notes = state.get("steering", [])
+    checks = state.get("verifications", [])
+    result.update(locked_sha=locked, checkpoint_sha=locked, latest_checkpoint=_fields(cp or {}, "rev commit"),
+                  attempt_id=active[-1]["attempt_id"] if active else None,
+                  latest_attempt=_fields(attempts[-1], "attempt_id status started_at finished_at exit_code"),
+                  event_count=len(state["events"]), steering_count=len(notes), verification_count=len(checks),
                   pending_steering_count=len(store.pending_steering(state)),
-                  unresolved_steering_count=len(unresolved),
-                  unresolved_steering_ids=[item["id"] for item in unresolved],
-                  verification_policy=config_info.get("policy", "off"),
-                  verification_timeout_sec=config_info.get("timeout_sec"),
-                  verifications=[_verification(v) for v in state.get("verifications", [])])
+                  unresolved_steering_count=len(store.unresolved_steering(state)),
+                  verification_policy=(state.get("verify_config") or {}).get("policy", "off"),
+                  pending_verify_count=sum(store.current_verification(state, v) and v.get("status") in ("pending_approval", "queued", "running") for v in checks),
+                  latest_verification=_fields((checks or [{}])[-1], "verify_id checkpoint_sha status"))
     return result
 
 
@@ -691,16 +849,28 @@ _DIFF_FILES = {"full": "changes.patch", "incremental": "incremental.patch", "rev
 
 
 @tool("relay_get_diff", "Read a full or incremental patch or review notes for the locked checkpoint.",
-      obj({**_RUN, "mode": _enum(*_DIFF_FILES)}, ("run_id",)))
+      obj({**_RUN, "mode": _enum(*_DIFF_FILES), **_PAGE}, ("run_id",)))
 def _diff(ctx, args):
-    run, state = _read_run(ctx, args["run_id"])
-    _, cp = _locked_checkpoint(state)
-    if not cp:
-        raise ValueError("No matching checkpoint")
+    rid = args["run_id"]
+    run = _run_dir(ctx, rid)
     mode = args.get("mode", "full")
-    review = _checked_ref(ctx, cp["review"], run / "checkpoints" / f"rev_{cp['rev']}" / "review")
-    text = read_text(ctx.root, review / _DIFF_FILES[mode], limit=512 * 1024)
-    return dict(mode=mode, diff=text, checkpoint_sha=cp.get("commit"), rev=cp["rev"])
+
+    def locate(raw):
+        _, state = _read_run(ctx, rid, raw)
+        _, cp = _locked_checkpoint(state)
+        if not cp:
+            raise ValueError("No matching checkpoint")
+        return _fields(cp, "rev commit"), "", False
+
+    cp, _, _, _ = _snapshot(ctx, run / "state.json", (rid, "checkpoint"), locate)
+    path = run / "checkpoints" / f"rev_{cp['rev']}" / "review" / _DIFF_FILES[mode]
+    identity = (rid, mode, cp["rev"], cp.get("commit"))
+
+    def build(text):
+        clean = _clean(text)
+        return dict(mode=mode, checkpoint_sha=cp.get("commit"), rev=cp["rev"]), clean, clean != text
+
+    return _page(args, "diff", _snapshot(ctx, path, identity, build))
 
 
 def _request(ctx, operation, args):
@@ -751,15 +921,17 @@ def _steer_clear(ctx, args):
     return dict(cleared=res["cleared"], pending_count=res["pending_count"])
 
 
-@tool("relay_cancel", "Pause or stop dispatch and terminate running local attempts and helpers.",
-      obj(dict(**_RUN, action=_enum("PAUSE", "STOP"), reason=_TEXT), ("run_id",)), write=True)
+@tool("relay_cancel", "Pause or stop dispatch. Pass the active attempt_id as expected_attempt_id before terminating local processes.",
+      obj(dict(**_RUN, action=_enum("PAUSE", "STOP"), reason=_TEXT, expected_attempt_id=_ID, request_id=_ID), ("run_id",)), write=True)
 def _cancel(ctx, args):
     action = args.get("action", "PAUSE")
     run, _ = _read_run(ctx, args["run_id"], closing=action == "STOP")
-    res = store.cancel_run(run, action=action, body=args.get("reason", "Cancelled by user"))
+    res = store.cancel_run(run, action=action, body=args.get("reason", "Cancelled by user"),
+                           expected_attempt_id=args.get("expected_attempt_id"), require_attempt=True,
+                           request_id=_request(ctx, "cancel", args))
     result = _fields(res, "action hard_kill transitioned next revision note")
     for key in ("cancelled", "cancelled_helpers"):
-        result[key] = [_fields(item, "id terminated status") for item in res[key]]
+        result[key] = [_fields(item, "id terminated status reason signal mode") for item in res[key]]
     return result
 
 
@@ -767,45 +939,45 @@ _VERIFY = dict(**_RUN, verify_id=_string(64, r"^v-[1-9][0-9]*$"), sha=_SHA)
 
 
 @tool("relay_verify_approve", "Authorize the registered verification on the given delivery SHA.",
-      obj(_VERIFY, _VERIFY), write=True)
+      obj(dict(**_VERIFY, request_id=_ID), _VERIFY), write=True)
 def _approve(ctx, args):
     run, _ = _read_run(ctx, args["run_id"])
-    res = store.verify_approve(run, args["verify_id"], expected_sha=args["sha"], approver=f"mcp:{ctx.role}")
+    res = store.verify_approve(run, args["verify_id"], expected_sha=args["sha"], approver=f"mcp:{ctx.role}",
+                               request_id=_request(ctx, "verify_approve", args))
     return dict(verification=_verification(res["verification"]), changed=res["changed"])
 
 
 @tool("relay_verify_waive", "Waive the verification gate for a specific SHA with an audit reason.",
-      obj(dict(**_VERIFY, reason=_string(2000)), (*_VERIFY, "reason")), write=True)
+      obj(dict(**_VERIFY, request_id=_ID, reason=_string(2000)), (*_VERIFY, "reason")), write=True)
 def _waive(ctx, args):
     run, _ = _read_run(ctx, args["run_id"])
     res = store.verify_waive(run, args["verify_id"], expected_sha=args["sha"],
-                             reason=args["reason"], approver=f"mcp:{ctx.role}")
+                             reason=args["reason"], approver=f"mcp:{ctx.role}",
+                               request_id=_request(ctx, "verify_waive", args))
     return dict(verification=_verification(res["verification"]))
 
 
 @tool("relay_verify_run", "Execute a queued verification outside the lock. Inspect executed and status.",
-      obj(_VERIFY, ("run_id", "verify_id")), write=True)
+      obj(dict(**_VERIFY, request_id=_ID), ("run_id", "verify_id")), write=True)
 def _verify(ctx, args):
     run, _ = _read_run(ctx, args["run_id"])
-    record = runtime.run_verification(run, args["verify_id"], expected_sha=args.get("sha"), report_execution=True)
+    record = runtime.run_verification(run, args["verify_id"], expected_sha=args.get("sha"), report_execution=True,
+                                      request_id=_request(ctx, "verify_run", args))
     return dict(executed=record["executed"], status=record["status"], verification=_verification(record))
 
 
 @tool("relay_land", "Apply an accepted delivery to its repository, optionally commit or clean. "
       "Only the registered verification command may be supplied.",
-      obj(dict(**_RUN, commit_msg=_TEXT, dry_run=_BOOL, clean=_BOOL, retry_sync=_BOOL, verify_cmd=_TEXT,
-               approve_reverify=_BOOL, skip_reverify=_BOOL, skip_reverify_reason=_string(2000)),
+      obj(dict(**_RUN, commit_msg=_TEXT, dry_run=_BOOL, clean=_BOOL, verify_cmd=_TEXT, approve_reverify=_BOOL),
           ("run_id",)), write=True)
 def _land(ctx, args):
     run, state = _read_run(ctx, args["run_id"])
-    if args.get("skip_reverify") and not args.get("skip_reverify_reason"):
-        raise ValueError("Skipping candidate verification requires a reason")
     if "verify_cmd" in args and args["verify_cmd"] != (state.get("verify_config") or {}).get("cmd"):
         raise PermissionError("Only the registered verification command is allowed")
     params = args.copy()
     del params["run_id"]
     params["do_clean"] = params.pop("clean", False)
-    res = checkpoint.land(run, **params)
+    res = checkpoint.land(run, mcp=True, **params)
     return dict(_fields(res, "branch checkpoint_rev accepted_sha dry_run committed commit_sha synced cleaned "
                         "recovered candidate_tree_sha candidate_attempt_id skip_reverify landed_commit"),
                 files=res.get("files", []))
@@ -926,9 +1098,11 @@ def _categories(ctx, args):
       obj(dict(models=_array(_string(256), 50, 1), focus=_string(512)), ("models",)), scope="weights")
 def _recommend(ctx, args):
     safe(ctx.root, ctx.root / "benchmarks.toml")
-    result = weights.recommend_for_models(args["models"], focus=args.get("focus", "overall"))
+    result = weights.recommend_for_models(args["models"], focus=args.get("focus", "overall"), mark_checked=False)
     return dict(_fields(result, "focus snapshot_date temperature min_weight max_weight "
-                        "lead_role_id lead_model weight_sum"), analysts=result["analysts"],
+                        "lead_role_id lead_model weight_sum"),
+                freshness=_fields(result["freshness"], "as_of age_days stale reason should_remind offline_fallback message"),
+                analysts=result["analysts"],
                 categories=result["categories"], unranked_roles=result["unranked_roles"])
 
 
@@ -966,7 +1140,7 @@ def _read_panel(ctx, pid):
 def _panel_view(state):
     result = _fields(state, "panel_id status created_at updated_at owner_id focus")
     result["analysts"] = [_fields(a, "role_id provider model weight authority") for a in state["profile"]["analysts"]]
-    result["r1_submissions"] = {role: _fields(sub, "role_id approach_id submitted_at")
+    result["r1_submissions"] = {role: _fields(sub, "role_id approach_id submitted_at submitted_by checked_by")
                                 for role, sub in state["r1_submissions"].items()}
     result["arbitration"] = _fields(state.get("arbitration") or {}, "status decision adopted_approach")
     result["spec"] = _fields(state.get("spec") or {}, "digest locked_at adopted_approach decision")

@@ -1,6 +1,8 @@
 """Bounded-I/O read-only observability for agent-relay runs, helpers, verifications, and multi-CLI streams."""
 from datetime import datetime, timezone
 import json
+import re
+from .verification import redact
 from pathlib import Path
 import subprocess
 import time
@@ -9,6 +11,16 @@ from . import checkpoint, providers, runtime
 from .store import latest_delivery_event, load, pending_steering, unresolved_steering
 
 _STREAM_CACHE: dict[str, dict] = {}
+
+
+def _safe_output(value):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_safe_output(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _safe_output(item) for key, item in value.items()}
+    return value
 
 
 def _parse_iso(ts: str | None):
@@ -43,7 +55,7 @@ def _fmt_duration(sec: int | None) -> str:
 
 
 def _clip(text, limit: int = 100) -> str:
-    text = " ".join(str(text or "").split())
+    text = " ".join(redact(str(text or "")).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -58,7 +70,7 @@ def _read_bounded(path: Path, max_bytes: int = 200000) -> dict | None:
             raw = f.read(max_bytes + 1)
         truncated = len(raw) > max_bytes or total_size > max_bytes
         text = raw[:max_bytes].decode("utf-8", errors="replace")
-        return dict(path=str(p), size=total_size, truncated=truncated, text=text)
+        return dict(path=str(p), size=total_size, truncated=truncated, text=redact(text))
     except OSError:
         return None
 
@@ -74,7 +86,9 @@ def _stderr_tail(path: Path, lines: int = 10, max_bytes: int = 16384) -> list[st
             if size > max_bytes:
                 f.seek(size - max_bytes)
             raw = f.read(max_bytes).decode("utf-8", errors="replace")
-        return [l for l in raw.splitlines() if l.strip()][-lines:]
+        if size > max_bytes:
+            raw = raw.partition("\n")[2]
+        return [l for l in redact(raw).splitlines() if l.strip()][-lines:]
     except OSError:
         return []
 
@@ -202,7 +216,7 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
                 # Jump near tail if log grew massively between polls
                 offset = max(0, st.st_size - max_chunk_bytes)
                 f.seek(offset)
-                f.readline()  # align to line boundary
+                f.readline(max_chunk_bytes)  # align within a bounded suffix
                 offset = f.tell()
             else:
                 f.seek(offset)
@@ -274,7 +288,8 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
     recent = recent[-200:]
     commands = commands[-100:]
     errors = errors[-10:]
-    subagent_calls = providers.inspect_subagent_delegations(p)
+    subagent_calls = providers.inspect_subagent_delegations(
+        p, lines=complete.decode(errors="replace").splitlines(), previous=state_res.get("subagent_calls", ()))
     state_res.update(
         exists=True,
         mtime=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
@@ -296,7 +311,7 @@ def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_ch
             recent=recent,
             commands=commands,
         )
-    return state_res
+    return _safe_output(state_res)
 
 
 def worktree_changed_files(ws: dict | None) -> list[str]:
@@ -370,13 +385,13 @@ def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
             lifecycle=ws.get("lifecycle"),
             repo=ws.get("repo"),
             accepted_sha=ws.get("accepted_sha"),
-            sync_status=ws.get("sync_status"),
+            sync_status=ws.get("sync_status"), last_sync_error=ws.get("last_sync_error"),
             changed_files=changed,
         )
     verifs = state.get("verifications", [])
     pending_verify = sum(1 for v in verifs if v.get("status") == "pending_approval")
     wpart = (state.get("participants") or {}).get("worker") or {}
-    return dict(
+    return _safe_output(dict(
         id=state["id"],
         run=str(run_dir),
         worker=state.get("worker"),
@@ -401,7 +416,7 @@ def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
         pending_steering_count=len(pending_steering(state)),
         unresolved_steering_count=len(unresolved_steering(state)),
         pending_verify_count=pending_verify,
-    )
+    ))
 
 
 def run_status(run_dir: Path, tail_n: int = 10) -> dict:
@@ -422,7 +437,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         receipt_path = d / "receipt.json"
         if not finished_at and receipt_path.exists():
             try:
-                finished_at = json.loads(receipt_path.read_text(encoding="utf-8")).get("finished_at")
+                finished_at = json.loads((_read_bounded(receipt_path, 65536) or {}).get("text", "")).get("finished_at")
             except (ValueError, OSError):
                 pass
         attempt_info = dict(
@@ -457,7 +472,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
             current=ws.get("current"),
             accepted_sha=ws.get("accepted_sha"),
             landed_commit=ws.get("landed_commit"),
-            sync_status=ws.get("sync_status"),
+            sync_status=ws.get("sync_status"), last_sync_error=ws.get("last_sync_error"),
             local_fs_verified=ws.get("local_fs_verified"),
             changed_files=changed,
         )
@@ -470,7 +485,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
         else (checkpoints[-1] if checkpoints else None)
     )
     wpart = (state.get("participants") or {}).get("worker") or {}
-    return dict(
+    return _safe_output(dict(
         id=state["id"],
         run=str(run_dir),
         worker=state.get("worker"),
@@ -513,7 +528,7 @@ def run_status(run_dir: Path, tail_n: int = 10) -> dict:
                  checkpoint_sha=e.get("checkpoint_sha"), preview=_clip(e["body"], 90))
             for e in events[-tail_n:]
         ],
-    )
+    ))
 
 
 def run_detail(run_dir: Path, tail_n: int = 30, max_diff_bytes: int = 200000) -> dict:
@@ -539,7 +554,7 @@ def run_detail(run_dir: Path, tail_n: int = 30, max_diff_bytes: int = 200000) ->
             incremental_patch=_read_bounded(rev_dir / "incremental.patch", max_bytes=max_diff_bytes),
         )
     info["diff"] = diff_info
-    return info
+    return _safe_output(info)
 
 
 def find_overlaps(items: list[dict]) -> list[dict]:
@@ -667,6 +682,13 @@ def format_status(info: dict) -> str:
             lines.append(f"Subagents: {len(sub_calls)} call(s) ({', '.join(parts)}{more})")
         for ev in stream["recent"]:
             lines.append(f"  [{ev['idx']:>3}] {ev['kind']:<6} {ev['summary']}")
+    noise = re.compile(r"^(?:WARNING:\s*This thread is configured to ask a human for approval"
+                       r"|- To (?:review requests yourself|change the thread's saved reviewer|disable approval prompts))", re.I)
+    errors = [line for line in info.get("stderr_tail") or [] if not noise.match(line.strip())]
+    if errors:
+        lines.append("Stderr tail:")
+        for l in errors:
+            lines.append(f"  | {l}")
     return "\n".join(lines)
 
 
@@ -692,7 +714,7 @@ def tail_run(run_dir: Path, follow: bool = False, interval: float = 1.0, last_n:
             new_ev = [ev for ev in parsed["recent"] if ev["idx"] > prev_idx]
             if first and not prev_idx:
                 new_ev = new_ev[-last_n:]
-            for ev in new_ev:
+            for ev in _safe_output(new_ev):
                 print(f"[stream {aid[:8]}:{ev['idx']}] {ev['kind']:<6} {ev['summary']}", flush=True)
             if new_ev:
                 seen_stream[aid] = new_ev[-1]["idx"]

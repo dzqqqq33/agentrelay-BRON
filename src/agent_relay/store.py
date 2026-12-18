@@ -5,6 +5,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+from copy import deepcopy
 from pathlib import Path
 import shutil
 import sys
@@ -22,6 +24,11 @@ MAX_IDEMPOTENCY = 100
 
 class ConflictError(ValueError):
     """Raised on optimistic-lock / stale revision / stale SHA conflicts (maps to HTTP 409)."""
+
+
+    def __init__(self, message, *, code="CONFLICT", field=None):
+        self.code, self.field = code, field
+        super().__init__(message)
 
 
 def bounded_text(value: str, limit: int = 12000) -> str:
@@ -205,7 +212,7 @@ def verification_for_sha(state: dict, sha: str | None) -> dict | None:
     if not sha:
         return None
     for item in reversed(state.get("verifications", [])):
-        if item.get("checkpoint_sha") == sha:
+        if item.get("checkpoint_sha") == sha and current_verification(state, item):
             return item
     return None
 
@@ -304,20 +311,65 @@ def audit(state: dict, kind: str, **details) -> None:
     log.append(dict(seq=len(log) + 1, time=timestamp(), kind=kind, **details))
 
 
-def _check_idempotency(state: dict, request_id: str | None) -> dict | None:
-    if not request_id:
+def _check_idempotency(state, request_id, operation, **params):
+    if request_id is None:
         return None
-    return state.get("idempotency", {}).get(request_id)
-
-
-def _record_idempotency(state: dict, request_id: str | None, result: dict) -> None:
-    if not request_id:
-        return
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 512:
+        raise ValueError("Invalid request_id")
+    raw = json.dumps([operation, params], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    digest = hashlib.sha256(raw.encode()).hexdigest()
     cache = state.setdefault("idempotency", {})
-    cache[request_id] = result
-    if len(cache) > MAX_IDEMPOTENCY:
-        for old_key in list(cache.keys())[:-MAX_IDEMPOTENCY]:
-            cache.pop(old_key, None)
+    if request_id in cache:
+        receipt = cache[request_id]
+        if receipt.get("sha256") != digest:
+            raise ConflictError("Request parameters changed", code="IDEMPOTENCY_CONFLICT", field="request_id")
+        if "result" not in receipt:
+            raise ConflictError("Inspect the pending operation", code="REQUEST_IN_PROGRESS", field="request_id")
+        return receipt["result"]
+    completed = [k for k,v in cache.items() if "result" in v or "sha256" not in v]
+    for old in completed[:1-MAX_IDEMPOTENCY]:
+        del cache[old]
+    cache[request_id] = dict(sha256=digest, started_at=timestamp())
+    return None
+
+
+def _record_idempotency(state, request_id, result):
+    if request_id:
+        state["idempotency"][request_id]["result"] = deepcopy(result)
+
+
+def active_attempts(state):
+    return [a for a in state.get("attempts", []) if a["status"] in ("running", "claimed")]
+
+
+def current_verification(state, v):
+    last = state["events"][-1]
+    return (last["kind"] == "READY_FOR_REVIEW" and v.get("delivery_seq") == last["seq"]
+            and v.get("checkpoint_sha") == last.get("checkpoint_sha"))
+
+
+def reconcile_verifications(run, state):
+    """Called with the board locked. A lost owner cannot publish a reliable result."""
+    from .runtime import pid_identity
+    changed = False
+    for record in state.get("verifications", []):
+        if record.get("status") != "running":
+            continue
+        attempt = (record.get("attempts") or [{}])[-1]
+        pid = attempt.get("owner_pid")
+        if pid and attempt.get("owner_start") and pid_identity(pid) == attempt["owner_start"]:
+            continue
+        record.update(status="unknown", outcome="unknown", finished_at=timestamp(), exit_code=None)
+        attempt.update(status="unknown", outcome="unknown", finished_at=record["finished_at"])
+        key = attempt.get("request_id")
+        receipt = state.get("idempotency", {}).get(key)
+        if receipt is not None and "result" not in receipt:
+            receipt["result"] = dict(deepcopy(record), executed=False)
+        audit(state, "verify_unknown", verify_id=record["verify_id"],
+              reason="Owner lost. Inspect verifier and logs before explicitly approving a rerun.")
+        changed = True
+    if changed:
+        commit(run, state)
 
 
 def _sync_partner_on_close(run: Path, state: dict) -> None:
@@ -483,16 +535,19 @@ def post_event(
     closed_state = None
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        cached = _check_idempotency(state, request_id, "post",
+                                    actor=actor, at=at, kind=kind, body=body, red=red,
+                                    unbaselined=unbaselined, kill=kill, grace=grace,
+                                    expected_sha=expected_sha, steer_dispositions=steer_dispositions)
         if cached is not None:
             return cached
         last = state["events"][-1]
         if at != last["seq"] or state["next"] == "closed":
-            raise ConflictError(f"Stale or closed handoff (expected seq={last['seq']}, next={state['next']}).")
+            raise ConflictError("Stale or closed handoff", code="STALE_REVISION", field="at")
         if expected_sha is not None:
             cur_sha = last.get("checkpoint_sha") or (state.get("workspace") or {}).get("current")
-            if cur_sha != expected_sha:
-                raise ConflictError(f"Checkpoint SHA changed (expected {expected_sha}, got {cur_sha}).")
+            if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", expected_sha) or cur_sha != expected_sha:
+                raise ConflictError("Checkpoint SHA changed", code="SHA_MISMATCH", field="expected_sha")
         records = []
         if steer_dispositions is not None:
             records = _validate_dispositions(state, actor, kind, steer_dispositions)
@@ -627,7 +682,8 @@ def post_event(
         result = dict(next=target, event=entry)
         if state.get("config"):
             result["running"] = [a["pid"] for a in state.get("attempts", []) if a["status"] == "running"]
-        _record_idempotency(state, request_id, result)
+        if not (to_kill_attempts or to_kill_helpers):
+            _record_idempotency(state, request_id, result)
         if target == "closed" and state.get("partner"):
             closed_state = json.loads(json.dumps(state))
         commit(run, state)
@@ -649,9 +705,9 @@ def post_event(
                     h["status"] = "cancelled"
                     h["finished_at"] = timestamp()
             audit(state, "hard_cancel", attempts=cancelled, helpers=cancelled_helpers)
+            result.update(cancelled=cancelled, cancelled_helpers=cancelled_helpers)
+            _record_idempotency(state, request_id, result)
             commit(run, state)
-        result["cancelled"] = cancelled
-        result["cancelled_helpers"] = cancelled_helpers
     if closed_state is not None:
         _sync_partner_on_close(run, closed_state)
     return result
@@ -665,6 +721,7 @@ def cancel_run(
     body: str = "Cancelled by user",
     expected_attempt_id: str | None = None,
     hard_kill: bool = True,
+    require_attempt: bool = False,
     request_id: str | None = None,
 ) -> dict:
     from . import runtime
@@ -674,16 +731,15 @@ def cancel_run(
     closed_state = None
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        cached = _check_idempotency(state, request_id, "cancel",
+                                    action=action, grace=grace, body=body, expected_attempt_id=expected_attempt_id, hard_kill=hard_kill, require_attempt=require_attempt)
         if cached is not None:
             return cached
         last = state["events"][-1]
-        if expected_attempt_id:
-            running_ids = [a["attempt_id"] for a in state.get("attempts", []) if a["status"] == "running"]
-            if running_ids and expected_attempt_id not in running_ids:
-                raise ConflictError(
-                    f"Active attempt changed (expected {expected_attempt_id}, running={running_ids})."
-                )
+        ids = [a["attempt_id"] for a in active_attempts(state)]
+        if ((expected_attempt_id is not None and ids != [expected_attempt_id])
+                or (require_attempt and ids and not expected_attempt_id)):
+            raise ConflictError("Active attempt changed", code="ATTEMPT_MISMATCH", field="expected_attempt_id")
         transitioned = False
         if state["next"] != "closed" and (action == "STOP" or state["next"] != "user"):
             target = "closed" if action == "STOP" else "user"
@@ -756,14 +812,15 @@ def steer_add(
     text = bounded_text(body)
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        cached = _check_idempotency(state, request_id, "steer",
+                                    actor=actor, resume=resume, expected_revision=expected_revision, body=body)
         if cached is not None:
             return cached
         if state["next"] == "closed":
             raise ConflictError("Cannot steer a closed run")
         last = state["events"][-1]
-        if resume and expected_revision is not None and last["seq"] != expected_revision:
-            raise ConflictError(f"Gate changed before steer+resume (expected #{expected_revision}, actual #{last['seq']}).")
+        if expected_revision is not None and last["seq"] != expected_revision:
+            raise ConflictError("Gate changed before steering", code="STALE_REVISION", field="expected_revision")
         queue = state.setdefault("steering", [])
         sid = f"st-{_steering_number(queue) + 1}"
         entry = dict(
@@ -804,7 +861,8 @@ def steer_add(
 def steer_clear(run: Path, target: str, *, request_id: str | None = None) -> dict:
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        cached = _check_idempotency(state, request_id, "steer_clear",
+                                    target=target)
         if cached is not None:
             return cached
         queue = state.setdefault("steering", [])
@@ -836,7 +894,9 @@ def verify_approve(
 ) -> dict:
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        reconcile_verifications(run, state)
+        cached = _check_idempotency(state, request_id, "verify_approve",
+                                    verify_id=verify_id, expected_sha=expected_sha, approver=approver)
         if cached is not None:
             return cached
         if state["next"] == "closed":
@@ -844,6 +904,8 @@ def verify_approve(
         v = next((x for x in state.get("verifications", []) if x["verify_id"] == verify_id), None)
         if not v:
             raise ValueError(f"Unknown verification ID: {verify_id}")
+        if not current_verification(state, v):
+            raise ConflictError("Verification belongs to a stale checkpoint SHA")
         if v["checkpoint_sha"] != expected_sha:
             raise ConflictError(f"Verification SHA mismatch (expected {expected_sha}, actual {v['checkpoint_sha']})")
         latest_del = latest_delivery_event(state)
@@ -856,6 +918,11 @@ def verify_approve(
             return result
         if v["status"] not in ("pending_approval", "unknown", "env_error", "timeout", "test_failed"):
             raise ConflictError(f"Cannot approve verification in status={v['status']}")
+        if v["status"] == "unknown":
+            from .runtime import pid_identity
+            att = (v.get("attempts") or [{}])[-1]
+            if approver.startswith("mcp:") or (att.get("pid_start") and pid_identity(att.get("pid")) == att["pid_start"]):
+                raise ConflictError("Inspect the interrupted verifier before manual approval")
         v["status"] = "queued"
         v["approved_by"] = approver
         v["approved_at"] = timestamp()
@@ -878,7 +945,9 @@ def verify_waive(
     reason = bounded_text(reason, limit=2000)
     with locked(run):
         state = load(run)
-        cached = _check_idempotency(state, request_id)
+        reconcile_verifications(run, state)
+        cached = _check_idempotency(state, request_id, "verify_waive",
+                                    verify_id=verify_id, expected_sha=expected_sha, approver=approver, reason=reason)
         if cached is not None:
             return cached
         if state["next"] == "closed":
@@ -886,8 +955,12 @@ def verify_waive(
         v = next((x for x in state.get("verifications", []) if x["verify_id"] == verify_id), None)
         if not v:
             raise ValueError(f"Unknown verification ID: {verify_id}")
+        if not current_verification(state, v):
+            raise ConflictError("Verification belongs to a stale checkpoint SHA")
         if v["checkpoint_sha"] != expected_sha:
             raise ConflictError(f"Verification SHA mismatch (expected {expected_sha}, actual {v['checkpoint_sha']})")
+        if v["status"] in ("running", "pass"):
+            raise ConflictError("Cannot waive a running or passed verification")
         v["status"] = "waived"
         v["waived_reason"] = reason
         v["approved_by"] = approver

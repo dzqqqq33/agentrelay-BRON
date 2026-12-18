@@ -678,3 +678,111 @@ def test_bound_status_and_diff_never_inspect_external_rollouts(home, monkeypatch
     call(home, "get_status", run_id=run.name, options=scope, denied=True)
     call(home, "get_diff", run_id=run.name, options=scope, denied=True)
     assert not inspected
+
+
+def test_writable_notice_exact_protocol_id_and_role_schema(home):
+    for opts in ([], ["--readonly"], ["--role", "worker"], ["--role", "reviewer"]):
+        data = b"".join(map(frame, [INIT, READY, rpc("tools/list"), rpc("ping", ident=SECRET)]))
+        proc = subprocess.run(["./bin/relay", "mcp", "--state-root", home, *opts], cwd=ROOT,
+                              input=data, capture_output=True, check=True, timeout=15)
+        assert not proc.stderr
+        init, listing, pong = map(json.loads, proc.stdout.splitlines())
+        assert pong["id"] == SECRET
+        assert ("--readonly" in init["result"].get("instructions", "")) == ("--readonly" not in opts)
+        if "--role" in opts:
+            post = next(x for x in listing["result"]["tools"] if x["name"] == "relay_post")
+            assert post["inputSchema"]["properties"]["actor"]["enum"] == [opts[-1]]
+
+
+def test_request_binding_and_stale_attempt(home, monkeypatch):
+    run = new_run(home)
+    args = dict(run_id=run.name, request_id="draft")
+    call(home, "steer", body="a", **args)
+    conflict = call(home, "steer", body="b", denied=True, **args)
+    assert conflict["code"] == "IDEMPOTENCY_CONFLICT" and conflict["current_revision"] == 1
+    assert conflict["next_action"] and not conflict["retryable"] and conflict["field"] == "request_id"
+    call(home, "steer", run_id=run.name, body="b", expected_revision=2, denied=True)
+    state = store.load(run)
+    state["attempts"] = [dict(attempt_id="active", attempt_dir=str(run / "attempts/active"),
+                              status="running", scope_unit="unavailable.scope", pid=999999)]
+    store.commit(run, state)
+    assert call(home, "get_status", run_id=run.name)["attempt_id"] == "active"
+    args["request_id"] = "cancel"
+    for attempt in ({}, {"expected_attempt_id": "old"}):
+        assert call(home, "cancel", denied=True, **args, **attempt)["code"] == "ATTEMPT_MISMATCH"
+    monkeypatch.setattr("agent_relay.runtime.scope_active", lambda unit: "unknown")
+    args["expected_attempt_id"] = "active"
+    result = call(home, "cancel", **args)
+    assert not result["cancelled"][0]["terminated"] and result["cancelled"][0]["reason"]
+    assert call(home, "cancel", **args) == result
+    assert call(home, "cancel", denied=True, action="STOP", **args)["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_status_and_cached_diff_pages(home, monkeypatch):
+    run = new_run(home)
+    state = store.load(run)
+    state["steering"] = [dict(id=f"st-{i}", status="queued", time="now", body="中"*12000) for i in range(59)]
+    review = run / "checkpoints/rev_1/review"
+    review.mkdir(parents=True)
+    state["checkpoints"] = [dict(rev=1, review=str(review))]
+    store.commit(run, state)
+    bad = new_run(home)
+    (bad / "state.json").write_text("broken")
+    assert [r["id"] for r in call(home, "list_runs")["runs"]] == [run.name]
+    status = call(home, "get_status", run_id=run.name)
+    assert len(json.dumps(status).encode()) < 4096 and status["steering_count"] == 59
+    assert "steering" not in status and "verifications" not in status
+    args = dict(run_id=run.name, detail="steering")
+    page = call(home, "get_status", **args)
+    assert page["truncated"] and len(page["detail"].encode()) <= 12288
+    assert call(home, "get_status", cursor=page["next_cursor"], **args)["detail"]
+    path = review / "changes.patch"
+    path.write_text("Authorization: Basic hidden\n" + "汉字"*90)
+    ctx = mcp_server.Context(home, "readonly", None)
+    reads = []
+    original = mcp_server._read_text
+
+    def track(stream, limit):
+        reads.append(limit)
+        return original(stream, limit)
+
+    monkeypatch.setattr(mcp_server, "_read_text", track)
+    args = dict(run_id=run.name, max_bytes=32)
+    diff = mcp_server._diff(ctx, args)
+    assert "hidden" not in diff["diff"] and diff["redacted"]
+    args["cursor"] = diff["next_cursor"]
+    assert mcp_server._diff(ctx, args)["diff"] and len(reads) == 2
+    assert not mcp_server.Session(ctx).ctx.pages
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(path.read_bytes())
+    replacement.replace(path)
+    with pytest.raises(store.ConflictError, match="Restart"):
+        mcp_server._diff(ctx, args)
+    monkeypatch.setattr(mcp_server, "_CACHE_BYTES", 1)
+    monkeypatch.setattr(mcp_server.time, "monotonic", lambda: 1e12)
+    mcp_server._diff(ctx, dict(run_id=run.name))
+    assert not ctx.pages
+
+
+def test_verify_orphan_requires_fresh_manual_approval(home, monkeypatch):
+    from agent_relay import runtime
+    repo = git_repo(home.parent / "repo")
+    run = new_run(home, repo=repo, worktree=True, min_free_gib=0, verify_policy="ask",
+                  verify_cmd="true", verify_timeout=5)
+    sha = store.post_event(run, actor="worker", kind="READY_FOR_REVIEW", at=1, body="done")["event"]["checkpoint_sha"]
+    args = dict(run_id=run.name, verify_id="v-1", sha=sha)
+    call(home, "verify_approve", request_id="approve", **args)
+    with monkeypatch.context() as patch:
+        patch.setattr(verification, "execute", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            runtime.run_verification(run, "v-1", request_id="interrupted")
+    state = store.load(run)
+    state["verifications"][0]["attempts"][0]["owner_start"] = "stale"
+    store.commit(run, state)
+    assert runtime.run_verification(run, "v-1", request_id="interrupted")["status"] == "unknown"
+    assert not call(home, "verify_run", **args)["executed"]
+    call(home, "verify_approve", denied=True, **args)
+    store.verify_approve(run, "v-1", expected_sha=sha)
+    result = call(home, "verify_run", request_id="run", **args)
+    assert result["status"] == "pass" and call(home, "verify_run", request_id="run", **args) == result
+    assert "pid_start" in store.load(run)["verifications"][0]["attempts"][-1]

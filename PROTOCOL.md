@@ -33,7 +33,7 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
 6. The CLI stages the patch in a temporary detached worktree at `target_head` and records the index tree before running the command outside the board lock. Commands use shell-style argument splitting without a shell, with model credentials and Git overrides stripped. Use trusted code and keep secrets out of commands and output. A worktree shares the Git repository and provides no process sandbox. The legacy Python API with caller-supplied state leaves lock ownership with the caller.
 7. Each `candidate_verifications` attempt records its ID, branch, target head, base and accepted commits, `candidate_tree_sha`, command, configuration digest, timeout, outcome, exit code and log path. Only a pass with unchanged tracked files, index and candidate HEAD qualifies. Generated untracked files are discarded. Failure leaves delivery verification and acceptance intact. Retry `land` for a fresh attempt after correcting the problem.
 8. Landing rechecks acceptance, workspace, target branch, HEAD and cleanliness. Verified commits use `git commit-tree` with the operator's identity and a prepared `git update-ref --stdin` transaction conditional on the expected HEAD. This path bypasses Git hooks and ordinary commit signing. Include required checks in the verification command. Git must support transaction commands. The index must match the candidate tree before publication. Without `--commit-msg`, changes stay staged.
-9. `workspace.land_intent` precedes target writes. Verified landings bind it to the parent, candidate attempt and tree, plus the expected commit when applicable. Only after checking the final commit's parent and tree (or staged tree) does the workspace become `merged`. A retry can recognize that exact commit after interruption. Legacy intents use parent and patch comparison. Inspect unexpected changes or an interrupted staged patch manually. Relay never resets the target to recover. `--retry-sync` runs only post-merge synchronization and optional cleanup.
+9. `workspace.land_intent` precedes target writes. Verified landings bind it to the parent, candidate attempt and tree, plus the expected commit when applicable. Only after checking the final commit's parent and tree (or staged tree) does the workspace become `merged`. A retry can recognize that exact commit after interruption. Legacy intents use parent and patch comparison. Inspect unexpected changes or an interrupted staged patch manually. Relay never resets the target to recover. `--retry-sync` requires a committed workspace with `sync_status=failed`. Check the remote side before retrying a timeout. The default `--sync-timeout` is 300 seconds.
 
 ## 3. Non-Interrupting Soft-Steering
 
@@ -140,7 +140,7 @@ Queued notes count toward the unresolved total and cannot be waived. Send `REVIS
 - **Tiered evidence-weighted arbitration & SHA-256 spec locking (`relay panel`)**:
   - Blind R1 isolates CLI analysts in read-only forks (`mode="panel_r1"`) and validates strict JSON schemas.
   - Pure subjective disagreement adopts the highest-weight camp / dynamic Lead immediately while preserving minority dissent and risks.
-  - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` and non-empty `ref`) from a dissenting camp triggers at most `max_challenge_rounds` (default `1`) targeted R2 verification; unresolved deadlocks escalate to `user`.
+  - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` and non-empty `ref`, independently attested via `--checked-by` on the submitted file) from a dissenting camp triggers at most `max_challenge_rounds` (default `1`) targeted R2 verification; unresolved deadlocks escalate to `user`.
   - `lock-spec` embeds a canonical SHA-256 `spec_digest` into both `spec.json` and `spec.md`; `pipeline` verifies the digest before execution and review.
 - **Dual execution modes & automated read-only CLI review (`relay pipeline`)**:
   - `separate_session`: executes in an isolated worktree & partner slot, then runs a read-only CLI Reviewer (`ACCEPT` / `REVISE` / `ESCALATE`) that cannot bypass unresolved user steering or unsatisfied mandatory verification gates.
@@ -182,8 +182,8 @@ All 23 tools are available to an unbound operator. The live `inputSchema` define
 | Read tool | Inputs and purpose |
 | --- | --- |
 | `relay_list_runs` | Set `include_all` to include closed runs. |
-| `relay_get_status` | `run_id` and optional `tail` for recent board events (0–100, default 10). |
-| `relay_get_diff` | `run_id` and `mode` of `full`, `incremental` or `review` for the delivery checkpoint. The default is `full`. A diff over 512 KiB requires local inspection. |
+| `relay_get_status` | `run_id` and optional `tail` for event previews (0–100, default 10). For paged JSON text set `detail` to `events`, `steering` or `verifications`. |
+| `relay_get_diff` | `run_id` and `mode` of `full`, `incremental` or `review` for the delivery checkpoint. The default is `full`. Follow `next_cursor` while `truncated` and verify `checkpoint_sha` on every page. |
 | `relay_list_panels`, `relay_get_panel` | List panels or inspect one by `panel_id`. |
 | `relay_partner_show`, `relay_partner_backflow_list` | Supply `owner_id` and optionally `slot`. Show supports `all_slots`. |
 | `relay_weights_categories`, `relay_weights_recommend` | Inspect capability categories or request weights for `models` and `focus`. |
@@ -194,10 +194,10 @@ Run writes take `run_id`. Read status first to obtain the current revision, deli
 | --- | --- |
 | `relay_post` | Supply `actor`, `at`, `kind` and `body`. Use `expected_sha` to pin review, `red` to escalate a worker request and `steer_dispositions` for the objects in section 3. The server binds each decision to its delivery. |
 | `relay_steer`, `relay_steer_clear` | Queue `body` with optional `resume` and `expected_revision`, or cancel pending notes by `target` (ID or `all`). |
-| `relay_cancel` | Use `action` of `PAUSE` (default) or `STOP` and an optional `reason`. This can terminate active processes. |
+| `relay_cancel` | Use `action` of `PAUSE` (default) or `STOP` and an optional `reason`. Copy the active `attempt_id` to `expected_attempt_id`. Inspect each termination result, especially `unknown`. |
 | `relay_verify_approve`, `relay_verify_waive` | Supply `verify_id` and matching `sha`. A waiver requires a `reason`. |
 | `relay_verify_run` | Supply `verify_id` and optionally `sha`. Only a queued verification can start. Check `executed` and `status` to distinguish a skipped call from a passed or failed check. |
-| `relay_land` | Use `dry_run` to check applicability, `commit_msg` to commit, `clean` to remove the workspace and `retry_sync` for a previously recorded sync. See the candidate controls below. |
+| `relay_land` | Use `dry_run` to check applicability, `commit_msg` to commit, `clean` to remove the workspace after landing. See the candidate controls below. |
 | `relay_partner_backflow_resolve`, `relay_partner_backflow_requeue` | Supply `owner_id`, `note_id`, `batch_id`, `actor` and optional `slot`. Resolve with `disposition` and `evidence` or `reason`, optionally `resolved_run` and `resolved_sha`. Requeue with `reason` and optional `delivered_run` and `attempt`. |
 | `relay_panel_init` | Supply inline `brief` text and a `repo` inside the state root. Optional inputs include `panel_id`, `owner_id`, `focus`, `approach_options` and `default_approach_id`. File-like brief text is literal. |
 | `relay_panel_submit_r1` | Supply `panel_id`, `role_id` and a structured R1 `payload`. MCP submissions retain `proposed_verify_cmd` as evidence only. Arbitration excludes these proposals when selecting a command for the pipeline. |
@@ -205,8 +205,10 @@ Run writes take `run_id`. Read status first to obtain the current revision, deli
 
 ### Execution and retries
 
-Use a stable `request_id` for retries of the same post, steer or clear. The cache separates tools and acting identities. Use a new key for a new intent. A client timeout can leave a verification or landing in progress. Query status before retrying and inspect any interrupted publication as described in section 2.
+Use a stable `request_id` for retries of the same post, steer, clear, cancel or verification operation. Changed parameters return `IDEMPOTENCY_CONFLICT`. The cache separates tools and acting identities. Use a new key for a new intent. A client timeout can leave a verification or landing in progress. Query status before retrying and inspect any interrupted publication as described in section 2.
 
-For a moved target, delivery approval does not authorize candidate verification. Choose at most one of `approve_reverify`, `verify_cmd` or `skip_reverify`. MCP accepts only an exact match to the registered verification command. MCP requires a nonempty `skip_reverify_reason` when skipping candidate verification. The client cannot supply a sync command, an arbitrary executable, a configuration file or an analyst launcher.
+Status detail and diff pages accept `cursor` and `max_bytes` (4–65536, default 12288). Concatenate text before parsing. A changed file invalidates the cursor. The per-session redacted cache expires after 60 seconds and holds up to 16 entries or 32 MiB. Use `structuredContent` for data and inspect error fields `code`, `field`, `current_revision`, `retryable` and `next_action`.
+
+For a moved target, choose either `approve_reverify` or the exact registered `verify_cmd`. Recovery, synchronization retries and skipping revalidation require the local CLI. Inspect an interrupted verification and its process before approving a new attempt.
 
 Treat local state, registered workspaces and commands as trusted. A registered Git workspace may be outside the state root. A detached Git worktree shares repository data and provides no process sandbox. Output is bounded and redacted. Keep credentials out of board text, patches, briefs and test output because these can reach the connected client.

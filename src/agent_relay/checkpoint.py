@@ -3,6 +3,7 @@ import base64
 from contextlib import ExitStack
 import difflib
 import fnmatch
+import fcntl
 import math
 import os
 from pathlib import Path
@@ -391,11 +392,24 @@ def _resolve_accepted_sha(state: dict) -> tuple[str, str | int]:
     raise ValueError("No accepted checkpoint SHA found to land")
 
 
-def _run_sync(repo: Path, sync_cmd: str) -> tuple[bool, str]:
-    proc = subprocess.run(shlex.split(sync_cmd), cwd=str(repo), capture_output=True, text=True)
-    if proc.returncode:
-        return False, (proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
-    return True, proc.stdout.strip()
+def _run_sync(run, state, cmd, timeout):
+    ws = state["workspace"]
+    ws.update(sync_status="running", sync_cmd=cmd, last_sync_error=None, sync_error=None)
+    commit(run, state)
+    try:
+        with tempfile.TemporaryDirectory(dir=config.temp_dir()) as tmp:
+            log = Path(tmp) / "sync.log"
+            result = verification.execute(Path(ws["repo"]), cmd, timeout, log)
+            ok = result["outcome"] == "pass"
+            out = log.read_text(errors="replace").strip()[-4096:]
+            if not ok:
+                out = f"{result['outcome']} (exit {result['exit_code']}) {out}".strip()
+    except OSError as exc:
+        ok, out = False, type(exc).__name__
+    error = None if ok else out
+    ws.update(sync_status="ok" if ok else "failed", last_sync_error=error, sync_error=error, updated=timestamp())
+    commit(run, state)
+    return ok, out
 
 
 def _target(repo: Path) -> tuple[str, str]:
@@ -548,6 +562,8 @@ def land(
     do_clean: bool = False,
     dry_run: bool = False,
     retry_sync: bool = False,
+    sync_timeout: float = 300,
+    mcp: bool = False,
     verify_cmd: str | None = None,
     approve_reverify: bool = False,
     skip_reverify: bool = False,
@@ -562,23 +578,35 @@ def land(
         raise ValueError("--skip-reverify-reason requires --skip-reverify")
     if dry_run and retry_sync:
         raise ValueError("--dry-run cannot retry sync")
-    with ExitStack() as stack:
+    if not math.isfinite(sync_timeout) or sync_timeout <= 0:
+        raise ValueError("Invalid sync timeout")
+    with ExitStack() as target_lock, ExitStack() as stack:
         locks = stack if state is None else None
         if state is None:
             stack.enter_context(locked(run))
             state = load(run)
+        ws = state.get("workspace") or {}
+        if mcp and (retry_sync or skip_reverify or sync_cmd or ws.get("land_intent")):
+            raise PermissionError("Recovery and sync require manual inspection")
+        if ws.get("mode") == "git":
+            fd = os.open(ws["repo"], os.O_RDONLY | os.O_DIRECTORY)
+            target_lock.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ConflictError("Another land owns this target worktree") from exc
         return _land(
             run, state, locks, commit_msg=commit_msg, sync_cmd=sync_cmd, do_clean=do_clean,
             dry_run=dry_run, retry_sync=retry_sync, verify_cmd=verify_cmd,
             approve_reverify=approve_reverify, skip_reverify=skip_reverify,
-            skip_reverify_reason=skip_reverify_reason,
+            skip_reverify_reason=skip_reverify_reason, sync_timeout=sync_timeout,
         )
 
 
 def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | None,
           sync_cmd: str | None, do_clean: bool, dry_run: bool, retry_sync: bool,
           verify_cmd: str | None, approve_reverify: bool, skip_reverify: bool,
-          skip_reverify_reason: str | None) -> dict:
+          skip_reverify_reason: str | None, sync_timeout: float) -> dict:
     ws = state.get("workspace")
     if not ws or ws.get("mode") != "git":
         raise ValueError("Land requires a Git worktree workspace")
@@ -588,15 +616,12 @@ def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | 
     if retry_sync:
         if ws.get("lifecycle") not in ("merged", "cleaned"):
             raise ValueError("--retry-sync requires an already-merged workspace")
+        if ws.get("sync_status") != "failed" or not ws.get("landed_commit"):
+            raise ConflictError("Retry requires an explicitly failed sync")
         cmd_to_run = sync_cmd or ws.get("sync_cmd")
         if not cmd_to_run:
             raise ValueError("No sync command recorded or provided")
-        ok, out = _run_sync(repo, cmd_to_run)
-        ws["sync_cmd"] = cmd_to_run
-        ws["sync_status"] = "ok" if ok else "failed"
-        ws["sync_error"] = None if ok else out
-        ws["updated"] = timestamp()
-        commit(run, state)
+        ok, out = _run_sync(run, state, cmd_to_run, sync_timeout)
         if not ok:
             raise ValueError(f"Sync retry failed: {out}")
         cleaned = False
@@ -636,6 +661,14 @@ def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | 
         if intent["accepted_sha"] != accepted_sha or intent["target_branch"] != branch:
             raise ConflictError("Previous land intent for another delivery or branch; inspect before retry")
         parent = intent["target_prev_head"]
+        if prev_head == parent and intent.get("candidate_tree_sha"):
+            if intent.get("commit_requested") or intent.get("commit_sha"):
+                raise ConflictError("Unresolved commit intent; inspect HEAD and index")
+            _check_tree(repo, intent["candidate_tree_sha"])
+            result.update(recovered=True, candidate_tree_sha=intent["candidate_tree_sha"],
+                          candidate_attempt_id=intent.get("candidate_attempt_id"))
+            if dry_run:
+                return result
         if prev_head != parent:
             _check_target(repo, branch, prev_head)
             if intent.get("candidate_tree_sha"):
@@ -689,16 +722,19 @@ def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | 
             _apply_candidate(run, state, repo, intent, patch)
             result.update(committed=bool(intent.get("commit_sha")), commit_sha=intent.get("commit_sha"))
         else:
+            with tempfile.TemporaryDirectory(dir=config.temp_dir()) as tmp:
+                index = Path(tmp) / "index"
+                git(repo, "read-tree", prev_head, index=index)
+                if patch:
+                    git(repo, "apply", "--cached", index=index, data=patch)
+                tree = git(repo, "write-tree", index=index).decode().strip()
+            _check_target(repo, branch, prev_head)
+            intent.update(candidate_tree_sha=tree, candidate_attempt_id=None, commit_requested=bool(commit_msg and files))
             ws["land_intent"] = intent
             commit(run, state)
-            try:
-                _check_target(repo, branch, prev_head)
-            except ConflictError:
-                ws.pop("land_intent")
-                commit(run, state)
-                raise
             if patch:
                 git(repo, "apply", "--index", data=patch)
+            _check_tree(repo, tree)
             if _target(repo) != (branch, prev_head):
                 raise ConflictError("Target moved during apply; inspect staged changes")
             if commit_msg and files:
@@ -710,7 +746,13 @@ def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | 
                 if proc.returncode:
                     raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "git commit failed")
                 result["commit_sha"] = git(repo, "rev-parse", "HEAD").decode().strip()
+                intent["commit_sha"] = result["commit_sha"]
+                commit(run, state)
+                _check_commit(repo, intent["commit_sha"], prev_head, tree)
+                _check_target(repo, branch, intent["commit_sha"])
+                _check_tree(repo, tree)
                 result["committed"] = True
+            result.update(candidate_tree_sha=tree, candidate_attempt_id=None)
 
     if result.get("candidate_tree_sha"):
         ws.update(candidate_tree_sha=result["candidate_tree_sha"],
@@ -722,20 +764,16 @@ def _land(run: Path, state: dict, locks: ExitStack | None, *, commit_msg: str | 
         landed_branch=branch,
         landed_commit=result["commit_sha"],
         sync_cmd=sync_cmd,
-        sync_status="pending" if sync_cmd else "none",
-        sync_error=None,
+        sync_status="pending" if sync_cmd and result["committed"] else "none",
+        sync_error=None, last_sync_error=None,
     )
     ws.pop("land_intent", None)
     audit(state, "land_recovered" if result["recovered"] else "landed",
           accepted_sha=accepted_sha[:8], landed_commit=result["commit_sha"])
     commit(run, state)
 
-    if sync_cmd:
-        ok, out = _run_sync(repo, sync_cmd)
-        ws["sync_status"] = "ok" if ok else "failed"
-        ws["sync_error"] = None if ok else out
-        ws["updated"] = timestamp()
-        commit(run, state)
+    if sync_cmd and result["committed"]:
+        ok, out = _run_sync(run, state, sync_cmd, sync_timeout)
         if not ok:
             raise ValueError(
                 f"Git commit {result['commit_sha'][:8] if result['commit_sha'] else ''} succeeded and state marked merged, "

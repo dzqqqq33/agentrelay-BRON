@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from . import checkpoint, config, providers, verification
 from .store import (
-    ConflictError,
+    ConflictError, _check_idempotency, _record_idempotency, reconcile_verifications, current_verification,
     atomic_write,
     audit,
     board,
@@ -57,7 +57,7 @@ def scope_supported() -> bool:
     return _SCOPE_SUPPORT_CACHE
 
 
-def scope_state(unit: str | None) -> str:
+def scope_active(unit: str | None) -> str:
     """Three-state systemd scope probe: 'active' | 'inactive' | 'unknown' (never masks query errors)."""
     if not unit or not shutil.which("systemctl"):
         return "unknown"
@@ -69,14 +69,15 @@ def scope_state(unit: str | None) -> str:
         out = proc.stdout.strip()
         if out in ("active", "activating", "deactivating"):
             return "active"
-        if out in ("inactive", "failed", "dead"):
-            return "inactive"
-        # systemctl returns exit 3/4 for inactive/not-found units
-        if proc.returncode in (3, 4) and not proc.stderr.strip():
+        if out in ("inactive", "failed", "dead") and proc.returncode in (3, 4):
             return "inactive"
         return "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def scope_state(unit):
+    return scope_active(unit)
 
 
 def pid_identity(pid: int | None) -> str | None:
@@ -122,46 +123,57 @@ def process_liveness(record: dict) -> dict:
     return dict(status=status, alive=status == "alive", pid_alive=pid_alive, scope_unit=unit, scope_state=u_state)
 
 
+def _terminate_scope(unit, rid, grace):
+    st = scope_state(unit)
+    if st == "unknown":
+        return dict(id=rid, mode="systemd_scope", unit=unit, terminated=False, status="unknown",
+                    reason="systemctl query failed; process state unknown")
+    if st == "inactive":
+        return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited",
+                    signal="already_exited")
+    subprocess.run(
+        ["systemctl", "--user", "kill", "--signal=SIGTERM", "--kill-who=all", unit],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    deadline = time.monotonic() + max(0.0, float(grace))
+    while time.monotonic() < deadline:
+        cur = scope_state(unit)
+        if cur == "inactive":
+            return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited", signal="SIGTERM")
+        if cur == "unknown":
+            return dict(id=rid, mode="systemd_scope", unit=unit, terminated=False, status="unknown",
+                        reason="scope state became unknown during SIGTERM")
+        time.sleep(0.1)
+    subprocess.run(
+        ["systemctl", "--user", "kill", "--signal=SIGKILL", "--kill-who=all", unit],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        if scope_state(unit) == "inactive":
+            return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited", signal="SIGKILL")
+        time.sleep(0.1)
+    final_st = scope_state(unit)
+    return dict(id=rid, mode="systemd_scope", unit=unit, terminated=final_st == "inactive",
+                status="exited" if final_st == "inactive" else final_st, signal="SIGKILL")
+
+
 def terminate_process(record: dict, grace: float = 5.0) -> dict:
     """Hard-cancel a scoped process tree (Linux systemd) or best-effort pgid (macOS/non-systemd)."""
     rid = record.get("attempt_id") or record.get("helper_id") or record.get("verify_id")
     unit = record.get("scope_unit")
     if unit:
-        st = scope_state(unit)
-        if st == "unknown":
-            return dict(id=rid, mode="systemd_scope", unit=unit, terminated=False, status="unknown",
-                        reason="systemctl query failed; process state unknown")
-        if st == "inactive":
-            return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited",
-                        signal="already_exited")
-        subprocess.run(
-            ["systemctl", "--user", "kill", "--signal=SIGTERM", "--kill-who=all", unit],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-        )
-        deadline = time.monotonic() + max(0.0, float(grace))
-        while time.monotonic() < deadline:
-            cur = scope_state(unit)
-            if cur == "inactive":
-                return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited", signal="SIGTERM")
-            if cur == "unknown":
-                return dict(id=rid, mode="systemd_scope", unit=unit, terminated=False, status="unknown",
-                            reason="scope state became unknown during SIGTERM")
-            time.sleep(0.1)
-        subprocess.run(
-            ["systemctl", "--user", "kill", "--signal=SIGKILL", "--kill-who=all", unit],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-        )
-        kill_deadline = time.monotonic() + 2.0
-        while time.monotonic() < kill_deadline:
-            if scope_state(unit) == "inactive":
-                return dict(id=rid, mode="systemd_scope", unit=unit, terminated=True, status="exited", signal="SIGKILL")
-            time.sleep(0.1)
-        final_st = scope_state(unit)
-        return dict(id=rid, mode="systemd_scope", unit=unit, terminated=final_st == "inactive",
-                    status="exited" if final_st == "inactive" else final_st, signal="SIGKILL")
+        try:
+            return _terminate_scope(unit, rid, grace)
+        except (OSError, subprocess.SubprocessError):
+            return dict(id=rid, mode="systemd_scope", terminated=False, status="unknown",
+                        reason="Scope signal failed, inspect manually")
 
     pgid = record.get("pgid")
     pid = record.get("pid")
+    if record.get("pid_start") and pid_identity(pid) != record["pid_start"]:
+        return dict(id=rid, mode="pgid_best_effort", terminated=False, status="unknown",
+                    reason="Process identity changed")
     if pgid and pid and pid_identity(pid) is not None:
         try:
             os.killpg(pgid, signal.SIGTERM)
@@ -750,17 +762,31 @@ def helper_kill(run: Path, name: str, *, remove_worktree: bool = False, grace: f
 # ---------- Out-of-lock Verification Runner (off / ask / auto) ----------
 
 def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = None,
-                     report_execution: bool = False) -> dict:
+                     report_execution: bool = False, request_id: str | None = None) -> dict:
     """Execute an approved/queued verification command OUTSIDE the board lock on its locked SHA."""
     with locked(run):
         state = load(run)
+        reconcile_verifications(run, state)
+        cached = _check_idempotency(state, request_id, "verify_run", verify_id=verify_id,
+                                    expected_sha=expected_sha, report_execution=report_execution)
+        if cached is not None:
+            return cached
         v = next((x for x in state.get("verifications", []) if x["verify_id"] == verify_id), None)
         if not v:
             raise ValueError(f"Unknown verification ID: {verify_id}")
         if expected_sha is not None and v["checkpoint_sha"] != expected_sha:
             raise ConflictError("Verification SHA mismatch")
+        if not current_verification(state, v) or state["next"] == "closed":
+            raise ConflictError("Stale verification delivery")
         if v["status"] != "queued":
-            return dict(v, executed=False) if report_execution else dict(v)
+            result = dict(v, executed=False) if report_execution else dict(v)
+            if request_id:
+                _record_idempotency(state, request_id, result)
+                commit(run, state)
+            return result
+        cfg = state.get("verify_config") or {}
+        if any(v[k] != cfg.get(k) for k in ("cmd", "policy", "timeout_sec", "config_digest")):
+            raise ConflictError("Verification configuration changed")
         ws = state.get("workspace")
         if not ws or ws.get("mode") != "git":
             raise ValueError("Verification requires a Git workspace")
@@ -768,13 +794,24 @@ def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = No
         vdir = run / "verifications" / f"{verify_id}_{aid[:8]}"
         vdir.mkdir(parents=True, exist_ok=True)
         v["status"] = "running"
-        v["attempts"].append(dict(attempt_id=aid, started_at=timestamp(), status="running"))
+        v["attempts"].append(dict(attempt_id=aid, started_at=timestamp(), status="running",
+                                  owner_pid=os.getpid(), owner_start=pid_identity(os.getpid()), request_id=request_id))
+        v["log_path"] = str(vdir / "verify.log")
         audit(state, "verify_started", verify_id=verify_id, attempt_id=aid, sha=v["checkpoint_sha"][:8])
         commit(run, state)
         sha = v["checkpoint_sha"]
         cmd = v["cmd"]
         timeout_sec = v["timeout_sec"]
         repo = Path(ws["repo"])
+
+    def started(pid):
+        with locked(run):
+            current = load(run)
+            rec = next(x for x in current["verifications"] if x["verify_id"] == verify_id)
+            if rec != v:
+                raise ConflictError("Verification attempt changed")
+            rec["attempts"][-1].update(pid=pid, pid_start=pid_identity(pid))
+            commit(run, current)
 
     # Execute completely outside board lock in an isolated detached temp worktree with sanitized env
     log_path = vdir / "verify.log"
@@ -784,7 +821,7 @@ def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = No
     summary_err = None
     try:
         checkpoint.git(repo, "worktree", "add", "--detach", str(temp_wt), sha)
-        result = verification.execute(temp_wt, cmd, timeout_sec, log_path)
+        result = verification.execute(temp_wt, cmd, timeout_sec, log_path, started=started)
         outcome, exit_code = result["outcome"], result["exit_code"]
         summary_err = result.get("error")
     except Exception as exc:
@@ -806,6 +843,8 @@ def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = No
         state = load(run)
         v = next(x for x in state["verifications"] if x["verify_id"] == verify_id)
         now = timestamp()
+        if v["status"] != "running" or v["attempts"][-1]["attempt_id"] != aid:
+            raise ConflictError("Verification attempt changed")
         v["status"] = outcome
         v["outcome"] = outcome
         v["exit_code"] = exit_code
@@ -819,6 +858,7 @@ def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = No
         latest_del = latest_delivery_event(state)
         is_current = bool(
             latest_del
+            and current_verification(state, v)
             and latest_del.get("checkpoint_sha") == sha
             and state["events"][-1]["seq"] == latest_del["seq"]
             and state["next"] == "reviewer"
@@ -843,8 +883,10 @@ def run_verification(run: Path, verify_id: str, *, expected_sha: str | None = No
                     escalate(state, f"Verification {verify_id} failed and feedback limit reached", log_path)
             elif outcome in ("env_error", "timeout", "unknown"):
                 escalate(state, f"Verification {verify_id} ended with {outcome}", log_path)
+        result = dict(v, executed=True) if report_execution else dict(v)
+        _record_idempotency(state, request_id, result)
         commit(run, state)
-        return dict(v, executed=True) if report_execution else dict(v)
+        return result
 
 
 def _sync_partner_after_attempt(run: Path, state: dict, part: dict, sid: str, smode: str) -> None:
@@ -884,6 +926,7 @@ def _valid_session_str(sid) -> str | None:
 
 
 def reconcile(run: Path, state: dict) -> None:
+    reconcile_verifications(run, state)
     reconcile_helpers(run, state)
     for a in state.get("attempts", []):
         if a["status"] not in ("claimed", "running"):
@@ -1006,7 +1049,7 @@ def step(run: Path, deadline: float | None = None) -> bool:
             raise ValueError("daemon requires an automatic run config")
         reconcile(run, s)
         # Check if any queued verification is ready (runs out-of-lock before notifying reviewer)
-        queued_v = [v for v in s.get("verifications", []) if v.get("status") == "queued"]
+        queued_v = [v for v in s.get("verifications", []) if v.get("status") == "queued" and current_verification(s, v)]
         if queued_v and s["next"] not in ("closed", "user"):
             verify_to_run = queued_v[-1]["verify_id"]
         else:
