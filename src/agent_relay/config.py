@@ -18,25 +18,39 @@ SECRET_ENV_RE = re.compile(
 SECRET_VALUE_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b")
 
 
-def _strip_toml_comment(line: str) -> str:
-    in_quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
-                in_quote = None
-            continue
-        if ch == "#" and in_quote is None:
-            return line[:idx]
-    return line
+def _toml_statements(text: str):
+    """Join multiline arrays without counting brackets in strings or comments."""
+    parts = []
+    depth = 0
+    for line in text.splitlines():
+        quote = None
+        escaped = False
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+            elif quote:
+                if ch == quote:
+                    quote = None
+                elif quote == '"' and ch == "\\":
+                    escaped = True
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "#":
+                line = line[:idx]
+                break
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError("Unexpected closing bracket in TOML")
+        if line.strip():
+            parts.append(line.strip())
+        if parts and depth == 0:
+            yield " ".join(parts)
+            parts.clear()
+    if depth:
+        raise ValueError("Unclosed bracket in TOML")
 
 
 def _split_toml_path(header: str) -> list[str]:
@@ -125,10 +139,7 @@ def _loads_toml_fallback(text: str) -> dict:
     """Minimal pure-stdlib TOML parser fallback for Python 3.10."""
     root: dict = {}
     current = root
-    for raw_line in text.splitlines():
-        line = _strip_toml_comment(raw_line).strip()
-        if not line:
-            continue
+    for line in _toml_statements(text):
         if line.startswith("[[") and line.endswith("]]"):
             keys = _split_toml_path(line[2:-2])
             node = root
@@ -157,7 +168,7 @@ def _loads_toml_fallback(text: str) -> dict:
             key = _split_toml_path(k_raw)[0]
             current[key] = _parse_toml_value(v_raw)
         else:
-            raise ValueError(f"Invalid TOML line: {raw_line!r}")
+            raise ValueError(f"Invalid TOML line: {line!r}")
     return root
 
 

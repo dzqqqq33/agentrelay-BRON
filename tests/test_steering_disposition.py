@@ -137,6 +137,7 @@ def test_git_validation_before_checkpoint_and_cli_binding(tmp_path):
     inject(run, "Add test", "Update docs")
     wt = store.load(run)["workspace"]["worktree_path"]
     (Path(wt) / "test.py").write_text("assert True\n")
+    (Path(wt) / ".env").write_text("excluded")
     head = checkpoint.git(wt, "rev-parse", "HEAD")
     for entries in [[WAIVE], [CONFIRM], [ADOPT, ADOPT], [dict(ADOPT, checkpoint_sha="fake")],
                     [dict(ADOPT, id="st-9")], [dict(ADOPT, evidence=None)], [dict(ADOPT, evidence="  ")]]:
@@ -147,8 +148,10 @@ def test_git_validation_before_checkpoint_and_cli_binding(tmp_path):
         [sys.executable, "-m", "agent_relay.cli", "post", str(run), "--as", "worker", "--at", "1",
          "READY_FOR_REVIEW", "--steer-disposition", json.dumps(ADOPT),
          "--steer-disposition", json.dumps(dict(ADOPT, id="st-2", evidence="test.py"))],
-        input="Ready", text=True, capture_output=True, check=True)
+        input="Ready", text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
     sha = json.loads(proc.stdout)["event"]["checkpoint_sha"]
+    assert checkpoint.git(wt, "ls-tree", "--name-only", sha).splitlines() == [b"test.py"]
     state = store.load(run)
     assert all(item["checkpoint_sha"] == sha for item in state["steering"])
     with pytest.raises(store.ConflictError):

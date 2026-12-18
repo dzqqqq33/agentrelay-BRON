@@ -195,7 +195,9 @@ def tree_at(worktree_path: Path, base_commit: str, temp_dir: Path) -> tuple[str,
     git(path, "read-tree", base_commit, index=index)
     if any(row.startswith(b"160000 ") for row in git(path, "ls-files", "-s", "-z", index=index).split(b"\0")):
         raise ValueError("Submodule contents require a separate workspace")
-    git(path, "add", "-u", "--", ".", index=index)
+    # Update all tracked paths. An explicit "." can fail to match on an
+    # empty base tree. Untracked files go through the filters below.
+    git(path, "add", "-u", index=index)
     tracked = set(names(git(path, "ls-files", "--cached", "-z")))
     indexed = set(names(git(path, "ls-files", "--cached", "-z", index=index)))
     additions = [
