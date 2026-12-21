@@ -443,7 +443,9 @@ def init_run(
         wpart.setdefault("fork_from_session", None)
         wpart.setdefault("forked_from_session", None)
         wpart.setdefault("session_origin", None)
-    run = root / str(uuid4())
+    # Use a stable spelling for absolute checkpoint and attempt references
+    # even when a caller enters through a temporary-directory alias.
+    run = root.parent.resolve() / root.name / str(uuid4())
     run.mkdir(parents=True, mode=0o700)
     state = dict(
         schema_version=SCHEMA_VERSION,

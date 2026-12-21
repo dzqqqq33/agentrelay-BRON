@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -218,22 +217,7 @@ def _parse_iso(ts: str | None) -> datetime | None:
 def _pid_alive(pid: int | None) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.exists():
-        try:
-            fields = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
-            return bool(fields) and fields[0] != "Z"
-        except (FileNotFoundError, IndexError, OSError):
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return runtime.pid_identity(pid) is not None
 
 
 def _resolve_run_state_path(root: Path, active_run: str) -> Path:

@@ -1,7 +1,9 @@
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import subprocess
 import sys
 
@@ -65,6 +67,14 @@ def test_fast_land_lock_timeout_and_sync_gate(tmp_path):
             checkpoint.land(run)
     finally:
         os.close(fd)
+    with store.locked(run):
+        state = store.load(run)
+        with patch.object(fcntl, "flock", side_effect=PermissionError(errno.EACCES, "busy")):
+            with pytest.raises(store.ConflictError, match="Another land"):
+                checkpoint.land(run, state)
+        with patch.object(fcntl, "flock", side_effect=PermissionError(errno.EPERM, "denied")):
+            with pytest.raises(PermissionError):
+                checkpoint.land(run, state)
     with pytest.raises(ValueError, match="timeout"):
         checkpoint.land(run, commit_msg="change", sync_cmd=f"{sys.executable} -c 'import time;time.sleep(5)'", sync_timeout=.1)
     state = store.load(run)

@@ -39,6 +39,21 @@ class Context:
     role: str
     run_id: str | None
     pages: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
+    configured_root: Path | None = None
+
+    def __post_init__(self):
+        # Session copies retain the original prefix and the pinned location.
+        if self.configured_root is None:
+            configured = Path(self.root).expanduser().absolute()
+            if ".." in configured.parts:
+                raise PermissionError("Invalid state root")
+            # Resolve OS aliases (e.g. macOS /var) only above the trust boundary.
+            # The root itself and all board paths must still pass no-follow checks.
+            object.__setattr__(self, "configured_root", configured)
+            object.__setattr__(self, "root", configured.parent.resolve() / configured.name)
+        safe(self.root, self.root)
+        if self.root.exists() and not self.root.is_dir():
+            raise ValueError("Expected a state directory")
 
 
 @contextmanager
@@ -524,12 +539,8 @@ def serve(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None, *,
         if role not in ROLES or run_id is not None and not RUN_ID_RE.fullmatch(run_id):
             raise ValueError
         raw = state_root or os.environ.get("RELAY_HOME") or Path.home() / ".agent-relay"
-        root = Path(raw).expanduser().absolute()
-        safe(root, root)
-        if root.exists() and not root.is_dir():
-            raise ValueError
-        ctx = Context(root, "readonly" if readonly else role, run_id)
-        with _state_environment(root), _protocol_output(stdout) as writer:
+        ctx = Context(Path(raw), "readonly" if readonly else role, run_id)
+        with _state_environment(ctx.root), _protocol_output(stdout) as writer:
             _loop(ctx, stdin if stdin is not None else sys.stdin.buffer, writer)
         return 0
     except (BrokenPipeError, KeyboardInterrupt):
@@ -1172,7 +1183,12 @@ def _panel_init(ctx, args):
     repo = params["repo"]
     if re.search(r"[\\%\x00-\x1f\x7f]", repo):
         raise ValueError("Invalid repository path")
-    params["repo"] = safe(ctx.root, ctx.root / repo)
+    # Map only the exact configured prefix. Never resolve a client-supplied
+    # suffix, even if a symlink happens to point back inside this root.
+    path = Path(repo)
+    if path.is_relative_to(ctx.configured_root):
+        path = path.relative_to(ctx.configured_root)
+    params["repo"] = safe(ctx.root, ctx.root / path)
     if not params["repo"].is_dir():
         raise ValueError("Repository must be a directory")
     return _panel_view(panel.init_panel(ctx.root, literal_brief=True, **params))

@@ -99,9 +99,21 @@ def pid_identity(pid: int | None) -> str | None:
     except PermissionError:
         return f"perm-{pid}"
     try:
-        proc = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=3)
-        val = proc.stdout.strip()
-        return val or f"alive-{pid}"
+        # kill(pid, 0) also succeeds for unreaped children. Keep the same
+        # start-time token for live processes and match Linux zombie handling.
+        proc = subprocess.run(["ps", "-o", "state=", "-o", "lstart=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=3)
+        fields = proc.stdout.split(maxsplit=1)
+        if fields and fields[0].startswith("Z"):
+            return None
+        if len(fields) == 2:
+            return fields[1].strip()
+        # The process may have exited between kill and ps.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None
+        return f"alive-{pid}"
     except (OSError, subprocess.SubprocessError):
         return f"alive-{pid}"
 

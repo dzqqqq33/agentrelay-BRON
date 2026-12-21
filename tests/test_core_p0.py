@@ -186,6 +186,22 @@ class CoreP0Test(unittest.TestCase):
             verified = checkpoint.local_fs_check(self.repo)
             self.assertIn(verified, (True, False))
 
+    def test_ps_without_proc_distinguishes_zombies_and_reaped_children(self):
+        from agent_relay import partner
+
+        with (patch.object(Path, "exists", return_value=False),
+              patch("os.kill") as probe, patch("subprocess.run") as ps):
+            start = "Mon Dec 21 13:15:17 2026"
+            ps.return_value.stdout = f"S+  {start}\n"
+            self.assertEqual(runtime.pid_identity(123), start)
+            self.assertIn("state=", ps.call_args.args[0])
+            ps.return_value.stdout = f"Z   {start}\n"
+            self.assertIsNone(runtime.pid_identity(123))
+            self.assertFalse(partner._pid_alive(123))
+            ps.return_value.stdout = ""
+            probe.side_effect = [None, ProcessLookupError()]
+            self.assertIsNone(runtime.pid_identity(123))
+
     def test_three_state_scope_unknown_never_reports_exited(self):
         with patch("subprocess.run", side_effect=OSError("dbus unavailable")), patch("shutil.which", return_value="/usr/bin/systemctl"):
             self.assertEqual(runtime.scope_state("relay-test.scope"), "unknown")

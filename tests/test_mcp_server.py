@@ -786,3 +786,51 @@ def test_verify_orphan_requires_fresh_manual_approval(home, monkeypatch):
     result = call(home, "verify_run", request_id="run", **args)
     assert result["status"] == "pass" and call(home, "verify_run", request_id="run", **args) == result
     assert "pid_start" in store.load(run)["verifications"][0]["attempts"][-1]
+
+
+def test_state_parent_alias_with_git_delivery(tmp_path):
+    physical = tmp_path / "private/var/folders"
+    physical.mkdir(parents=True)
+    alias = tmp_path / "var"
+    alias.symlink_to(physical.parent, target_is_directory=True)
+    home = alias / "folders/state"
+    repo = git_repo(alias / "folders/repo")
+    run = new_run(home, repo=repo, worktree=True, min_free_gib=0)
+    wt = Path(store.load(run)["workspace"]["worktree_path"])
+    (wt / "target").write_text("changed")
+    store.post_event(run, actor="worker", at=1, kind="READY_FOR_REVIEW", body="done")
+    assert call(home, "get_status", run_id=run.name)["revision"] == 2
+    assert "changed" in call(home, "get_diff", run_id=run.name)["diff"]
+    call(home, "steer", run_id=run.name, body="check")
+    assert len(store.load(physical / "state/runs" / run.name)["steering"]) == 1
+    checkpoint.preflight(run, store.load(run))
+    local = git_repo(home / "local")
+    assert call(home, "panel_init", repo=str(local), brief="review", panel_id="local")["panel_id"] == "local"
+    (home / "link").symlink_to(local, target_is_directory=True)
+    call(home, "panel_init", repo=str(home / "link"), brief="no", panel_id="linked", denied=True)
+    call(home, "panel_init", repo=str(home / "../repo"), brief="no", panel_id="escape", denied=True)
+    assert checkpoint.read_file(local, "target")[0] == b"1"
+    (local / "link").symlink_to(repo, target_is_directory=True)
+    with pytest.raises(OSError):
+        checkpoint.read_file(local, "link/target")
+
+
+def test_parent_alias_does_not_authorize_links_at_or_below_root(tmp_path):
+    physical = tmp_path / "private"
+    physical.mkdir()
+    alias = tmp_path / "tmp"
+    alias.symlink_to(physical, target_is_directory=True)
+    home = alias / "state"
+    run = new_run(home)
+    root_link = alias / "redirect"
+    root_link.symlink_to(home, target_is_directory=True)
+    out = io.BytesIO()
+    assert mcp_server.serve(io.BytesIO(frame(INIT)), out, state_root=root_link) == 1
+    assert not out.getvalue()
+    saved = physical / "saved"
+    run.rename(saved)
+    run.symlink_to(saved, target_is_directory=True)
+    before = snapshot(saved)
+    call(home, "get_status", run_id=run.name, denied=True)
+    call(home, "steer", run_id=run.name, body="denied", denied=True)
+    assert snapshot(saved) == before

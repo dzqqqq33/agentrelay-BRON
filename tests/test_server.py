@@ -205,6 +205,22 @@ class ServerTest(unittest.TestCase):
         headers["X-Relay-Token"] = result["token"]
         return st.port, headers
 
+    def test_serve_with_aliased_parent(self):
+        alias = self.base / "var"
+        physical = self.base / "private/var"
+        physical.mkdir(parents=True)
+        alias.symlink_to(physical, target_is_directory=True)
+        self.runs = alias / "folders/runs"
+        run = store.init_run(root=self.runs, wt_root=alias / "trees", brief="via alias",
+                             worker="generic", reviewer="manual", participants={}, runtime_config=None)
+        port, headers = self._authenticated(self.runs / run.name)
+        code, data = self._req(port, "/api/run?id=" + run.name, headers=headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["run"]["id"], run.name)
+        code, _ = self._req(port, "/api/steer", "POST", {"id": run.name, "body": "note"}, headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(store.load(physical / "folders/runs" / run.name)["steering"][0]["body"], "note")
+
     def test_inbox_scope_and_panel_phases(self):
         from agent_relay import panel, roles
         port, headers = self._authenticated()

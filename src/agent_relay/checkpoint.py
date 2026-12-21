@@ -2,6 +2,7 @@
 import base64
 from contextlib import ExitStack
 import difflib
+import errno
 import fnmatch
 import fcntl
 import math
@@ -595,7 +596,9 @@ def land(
             target_lock.callback(os.close, fd)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    raise
                 raise ConflictError("Another land owns this target worktree") from exc
         return _land(
             run, state, locks, commit_msg=commit_msg, sync_cmd=sync_cmd, do_clean=do_clean,

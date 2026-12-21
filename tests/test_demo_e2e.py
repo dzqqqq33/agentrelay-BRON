@@ -23,6 +23,13 @@ class DemoE2ETest(unittest.TestCase):
 
         clean_env = dict(os.environ)
         clean_env.pop("PYTHONPATH", None)
+        clean_env.pop("RELAY_TMPDIR", None)
+        temp = tempfile.TemporaryDirectory(dir=str(config.temp_dir()))
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        (base / "private/var/folders").mkdir(parents=True)
+        (base / "var").symlink_to(base / "private/var", target_is_directory=True)
+        clean_env["TMPDIR"] = str(base / "var/folders")
         proc = subprocess.run(
             [str(launcher), "demo"],
             env=clean_env,

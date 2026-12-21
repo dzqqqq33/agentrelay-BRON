@@ -45,6 +45,12 @@ jobs:
             grep -hE '^(FAILED |ERROR |not ok )' "$RUNNER_TEMP"/{pytest,web}.log 2>/dev/null || echo 'See the failed step for details.'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # Report only test identifiers in public annotations, never assertion data.
+          if [[ -f "$RUNNER_TEMP/pytest.log" ]]; then
+            awk '/^(FAILED|ERROR) tests\// && match($2, /^tests\/[a-zA-Z0-9_./:]+/) {
+              print "::error title=pytest::" substr($2, 1, RLENGTH)
+            }' "$RUNNER_TEMP/pytest.log"
+          fi
       - name: Run offline zero-key demo
         run: relay demo
       - name: Static privacy & secret leak audit
