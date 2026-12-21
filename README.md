@@ -59,14 +59,14 @@ that directory for `~/.codex/skills`. Start a new session with the same
 
 **Debate only** · Ask for the strongest evidence on each side.
 
-> 用 cross-model-debate 让 Claude 和 Codex 独立判断重试是否会导致重复扣款。列出分歧和验证方法，先不改代码。
+> 用 cross-model-debate 让 Claude 和 Codex 独立判断xxxxx。列出分歧和验证方法，先不改代码。
 
 For a DeepSeek peer, set `DEEPSEEK_API_KEY` in the host environment.
 Keep the key out of chat, profiles and Git.
 
 **First session** · Choose a peer and save your preferences.
 
-> 用 bron 和 ds 一起分析如何修复重复提交，用 medium 落实并存为默认，以后不询问权重。
+> 用 bron 和 ds 一起分析xxxxx，用 medium 落实并存为默认，以后不询问权重。
 
 **Next session** · Describe the next task and reuse the saved roles.
 
