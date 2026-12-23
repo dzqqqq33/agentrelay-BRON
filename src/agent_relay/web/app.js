@@ -29,6 +29,8 @@
     pollVersion: 0,
     polling: false,
     panelId: '',
+    panelControl: false,
+    panelOpened: false,
     inbox: null,
     draftAnchor: null, // { runId, revision, sha } pinned when user begins typing reply
     timer: null,
@@ -122,6 +124,7 @@
       const meta = await metaRes.json();
       state.standalone = Boolean(meta.standalone);
       state.writable = Boolean(meta.writable);
+      state.panelControl = Boolean(meta.panel_control);
       state.boundRunId = meta.bound_run_id || '';
       const params = new URLSearchParams(window.location.search);
       const code = params.get('bootstrap');
@@ -212,7 +215,143 @@
   const terminalPanels = new Set(['launch_failed', 'failed', 'completed', 'accepted', 'landed',
     'archived', 'closed', 'cancelled', 'stopped']);
 
+  const interventionNames = {ask: '提问', pause: '暂停', resume: '继续', extend: '追加一轮',
+    weights: '重新加权', stop: '结束辩论', decide: '人工裁决', followup: '新面板追问'};
+  const drafts = new Map();
+  const posting = new Set();
+
+  function evolution(panel, analyst, list) {
+    const rows = panel.rounds.flatMap(r => r.entries.filter(x => x.role_id === analyst.role_id)
+      .map(x => ({...x, n: r.round})));
+    if (!rows.length) return '<p class="muted">等待首轮观点</p>';
+    const first = rows[0], last = rows.at(-1);
+    const labels = {accepted: '采纳', partial: '部分采纳', rejected: '反驳', open: '保留分歧'};
+    const replies = rows.flatMap(row => (row.responses || []).map((answer, i) => {
+      const question = row.responding_to?.[i] || '';
+      const label = labels[row.dispositions?.[i]];
+      const explicit = answer.trim().match(/^(接受|采纳|修正|撤回|部分接受|部分采纳|不同意|反驳|拒绝)/);
+      const tag = label || (explicit ? '原文称「' + explicit[1] + '」' : '未标注');
+      const peer = panel.analysts.find(a => question.startsWith(a.role_id + ': '));
+      const prompt = peer ? question.slice(peer.role_id.length + 2) : question;
+      return `<details class="exchange" data-exchange="${esc(analyst.role_id)}-${Number(row.n)}-${i}"><summary><b>${esc(tag)}</b> R${Number(row.n)} · ${esc(peer?.model || '对方质疑')}<p>${esc(prompt)}</p></summary><p>${esc(answer)}</p></details>`;
+    }));
+    const route = last.n === 1 ? '首轮立场' : !last.approach_id ? '最新观点 · 方案编号未标注'
+      : last.approach_id === first.approach_id ? '保留原方案' : '改为 ' + last.approach_id;
+    return `<div class="position"><small>R1 · 起点 · ${esc(first.approach_id)}</small><p>${esc(first.stance_summary)}</p></div>` +
+      rows.slice(1, -1).map(row => `<details class="middle-round" data-exchange="${esc(analyst.role_id)}-${Number(row.n)}"><summary>R${Number(row.n)} · ${esc(row.approach_id || '中间观点')}</summary><p>${esc(row.stance_summary)}</p></details>`).join('') +
+      (last.n === 1 ? '' : `<div class="position latest"><b>R${Number(last.n)} · ${esc(route)}</b><p>${esc(last.stance_summary)}</p></div>`) +
+      (replies.length ? `<strong>对方质疑与回应 · ${replies.length}</strong><small>　展开查看理由</small>${replies.join('')}` : '') +
+      list('仍有分歧', last.unresolved);
+  }
+
+  function interventionLog(panel) {
+    const events = panel.interventions || [];
+    if (!events.length) return '';
+    return '<h3>干预记录</h3>' + events.map(event => {
+      const round = panel.rounds.find(r => r.round === event.round);
+      const recipients = panel.analysts.filter(a => event.target === '*' || event.target === a.role_id);
+      const answers = round ? recipients.map(a => {
+        const reply = round.entries.find(r => r.role_id === a.role_id)?.user_answers?.[event.id];
+        return `<p><b>${esc(a.model || a.role_id)}</b> · ${esc(reply || (panel.status === 'stopped' ? '未作答' : '等待作答'))}</p>`;
+      }).join('') : '';
+      const weights = event.weights ? panel.analysts.map(a => (a.model || a.role_id) + ' ' + event.weights[a.role_id] + '%').join(' · ') : '';
+      return `<div class="history-item"><small>${esc(event.time)}</small> <b>${esc(interventionNames[event.action])}${round ? ' · R' + Number(event.round) : ''}</b>
+        ${esc(event.target === '*' ? '所有模型' : event.target)} ${esc(weights)} ${esc(event.text)}${answers}</div>`;
+    }).join('');
+  }
+
+  function renderControls(panel) {
+    const box = $('debate-controls');
+    const id = panel.panel_id;
+    const locked = panel.status === 'spec_locked';
+    const paused = panel.status === 'paused';
+    const n = panel.rounds.length;
+    const canDecide = ['ready_to_lock', 'escalate_to_user'].includes(panel.status);
+    if (!state.panelControl || !panel.revision || terminalPanels.has(panel.status) || (locked && n >= 5)) {
+      box.textContent = !state.panelControl ? '只读视图 · 实时干预请用 relay serve --panel-control --open 启动。' : '本场已结束，保留历史记录。';
+      box.dataset.layout = '';
+      return;
+    }
+    const draft = drafts.get(id) || {text: '', target: '*'};
+    drafts.set(id, draft);
+    const layout = [id, panel.status, n, panel.current_round, panel.analysts.map(a => a.effective_weight)].join('|');
+    if (box.dataset.layout !== layout) {
+      box.dataset.layout = layout;
+      const options = panel.analysts.map(a => `<option value="${esc(a.role_id)}">${esc(a.model || a.role_id)}</option>`).join('');
+      const button = (key, title, style = 'ghost') => `<button type="button" class="btn btn-${style}" data-control="${key}">${title}</button>`;
+      const fields = panel.analysts.map(a => `<label>${esc(a.model || a.role_id)}
+        <input type="number" min="0.01" max="100" step="0.01" data-rid="${esc(a.role_id)}" value="${(100 * a.effective_weight).toFixed(2)}"> %</label>`).join('');
+      box.innerHTML = `<div class="control-line"><strong>实时干预</strong><span class="muted">${locked ? '已锁定 · 追问会保留原记录并创建新面板' : paused ? '已暂停' : panel.current_round ? 'R' + Number(panel.current_round) + ' / ' + n : esc(panel.status)}</span>
+        <select id="question-target" aria-label="提问或裁决对象"><option value="*">所有模型</option>${options}</select></div>
+        <textarea id="panel-question" maxlength="3000" rows="2" aria-label="补充问题或裁决理由" placeholder="输入补充问题、证据、研究方向或裁决理由…"></textarea>
+        <div class="control-line">${locked ? button('followup', '在新面板追问', 'primary') :
+          button('ask', '下一轮加入', 'primary') +
+          (paused ? button('resume', '继续辩论', 'ok') : button('pause', '暂停并提问', 'warn')) +
+          (n < 5 ? button('extend', '追加一轮') : '') +
+          (canDecide ? button('decide', '人工裁决', 'warn') : '') +
+          button('stop', '结束辩论', 'danger')}</div>
+        ${locked ? '' : `<details id="adjust-weights"><summary>重新加权</summary><div class="control-line">${fields}${button('weights', '应用权重')}</div></details>`}
+        <div class="muted small" id="control-hint"></div>`;
+      $('panel-question').value = draft.text;
+      $('question-target').value = draft.target;
+    }
+    const note = $('panel-question'), who = $('question-target');
+    const hint = () => {
+      const current = panel.current_round || ((panel.paused_from || panel.status) === 'collecting_r1' ? 2 : 0);
+      const already = panel.rounds.find(r => r.round === current)?.entries.some(e => who.value === '*' || e.role_id === who.value);
+      const deliver = current + (already ? 1 : 0);
+      const actionable = deliver && deliver <= n;
+      const ask = box.querySelector?.('[data-control=ask]');
+      if (ask) ask.disabled = !actionable;
+      const destination = locked ? '追问进入 R' + (n + 1) : deliver && deliver <= n ? '投递至 R' + deliver : '暂无可投递轮次' + (n < 5 ? '，可带问题追加一轮' : '');
+      $('control-hint').textContent = destination + ' · 由主持端继续派发，网页不会自动调用模型。定向回答在后续轮次共享。';
+    };
+    const capture = () => {
+      draft.text = note.value;
+      draft.target = who.value;
+      hint();
+    };
+    note.oninput = who.onchange = capture;
+    hint();
+    box.onclick = async e => {
+      const action = e.target.closest('[data-control]')?.dataset.control;
+      if (!action || posting.has(id) || id !== state.panelId) return;
+      const payload = {id, revision: panel.revision, action};
+      if (['ask', 'pause', 'extend', 'followup', 'decide'].includes(action)) {
+        payload.text = note.value.trim();
+        payload.target = who.value;
+        if (!payload.text && !['pause', 'extend'].includes(action)) return showToast('请先填写内容。', true);
+      }
+      if (action === 'weights') payload.weights = Object.fromEntries(Array.from(box.querySelectorAll('[data-rid]'), el => [el.dataset.rid, Number(el.value)]));
+      if (action === 'decide' && who.value === '*') return showToast('请指定要采纳的模型。', true);
+      if (action === 'stop' && !window.confirm('结束本场辩论？记录将保留，不能继续提交。')) return;
+      if (action === 'decide' && !window.confirm('采纳 ' + who.value + ' 的最新方案并保存裁决理由？')) return;
+      posting.add(id);
+      try {
+        const result = await apiPost('/api/panel/control', payload);
+        if (payload.text && draft.text.trim() === payload.text) draft.text = '';
+        if (id === state.panelId) {
+          if (payload.text) note.value = draft.text;
+          if (action === 'followup') {
+            state.inbox = null;
+            state.panelId = result.panel_id;
+            clearDebate();
+            $('debate').scrollIntoView?.({block: 'start'});
+          }
+          box.dataset.layout = '';
+        }
+        showToast(action === 'stop' ? '辩论已结束，勾选 Include closed 可查看历史。' : interventionNames[action] + '已记录');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        posting.delete(id);
+        await pollNow(true);
+      }
+    };
+  }
+
   function renderDebate(panel) {
+    renderControls(panel);
     const target = $('debate-body');
     const pct = value => (100 * value).toFixed(1) + '%';
     const list = (title, items) => items?.length
@@ -240,6 +379,9 @@
     const html = `<p>${esc(panel.status)} · ${esc(panel.focus || 'profile weights')} ${esc(panel.snapshot_date)}</p>` +
       cards(a => `<p>${pct(a.initial_weight)} → <b>${pct(a.effective_weight)}</b> · ${esc(a.source)}
         ${a.unranked ? '<mark>unranked</mark>' : ''}</p><progress max="1" value="${Number(a.effective_weight)}"></progress>`) +
+      (panel.parent_panel ? `<p>延续自 ${esc(panel.parent_panel)}</p>` : '') +
+      interventionLog(panel) +
+      '<h3>观点演化追踪</h3>' + cards(a => evolution(panel, a, list)) +
       panel.rounds.map(r => `<h3>Round ${Number(r.round)}${r.round === panel.current_round ? ' · Live' : ''}</h3>` +
         cards(a => stance(r.entries.find(e => e.role_id === a.role_id)))).join('') +
       (arb.decision ? `<h3>Decision · ${esc(arb.decision)}</h3><p>${esc(arb.adopted_approach)} ${esc(arb.rationale)}</p>` : '') +
@@ -247,13 +389,17 @@
       list('Minority opinions', arb.minority_dissent?.map(d => d.role_id + ' · ' + d.stance_summary)) +
       (panel.spec_summary ? `<h3>Locked spec.md</h3><p>${esc(panel.spec_summary)}</p>` : '');
     if (target.dataset.html !== html) {
+      const open = new Set(Array.from(target.querySelectorAll('details[open]'), el => el.dataset.exchange));
       target.innerHTML = html;
+      for (const el of target.querySelectorAll('details')) el.open = open.has(el.dataset.exchange);
       target.dataset.html = html;
     }
   }
 
   function clearDebate(message = '') {
     const target = $('debate-body');
+    $('debate-controls').textContent = '';
+    $('debate-controls').dataset.layout = '';
     target.dataset.html = '';
     target.textContent = message;
   }
@@ -280,6 +426,10 @@
     };
     const choices = (data.all_panels || data.panels).filter(visiblePanel);
     data = {human: data.human.filter(visible), review: data.review.filter(visible), panels: data.panels.filter(visiblePanel)};
+    if (state.panelControl && !state.panelOpened && choices.length) {
+      state.panelOpened = true;
+      state.panelId ||= choices.reduce((a, b) => a.updated_at > b.updated_at ? a : b).panel_id;
+    }
     if (!choices.some(p => p.panel_id === state.panelId)) {
       state.panelId = '';
       clearDebate();
@@ -684,7 +834,7 @@
         await pollDebate(version);
         if (version !== state.pollVersion) return;
       }
-      $('mode-badge').textContent = `● 2s live · ${state.writable ? 'writable' : 'read-only'}`;
+      $('mode-badge').textContent = `● 2s live · ${state.panelControl ? '辩论可干预' : state.writable ? 'writable' : 'read-only'}`;
     } catch {
       if (version !== state.pollVersion) return;
       state.confirmAction = null;

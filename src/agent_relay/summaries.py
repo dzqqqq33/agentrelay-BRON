@@ -18,6 +18,8 @@ def _clip(text, limit=300, budget=480):
 def _next_panel(st, missing):
     status = st["status"]
     pid = st["panel_id"]
+    if status in ("paused", "stopped"):
+        return f"panel status {pid}"
     if status == "collecting_round":
         n = st["current_round"]
         if not n:
@@ -78,6 +80,9 @@ def panel_summary(root, operation, result, state_root=None):
     missing = [a for a in prof.analysts if a.role_id not in submissions]
     lines = [f"panel_id: {pid}  status: {st['status']}  R1: {len(submissions)}/{len(prof.analysts)}",
              f"panel_dir: {directory}"]
+    for event in st.get("interventions", []):
+        if event.get("round") == st.get("current_round") and event.get("round"):
+            lines.append(f"User question {event['id']} -> {event['target']} (user_answers): {_clip(event['text'], 220)}")
     for number, entries in st.get("rounds", {}).items():
         for rid, row in entries.items():
             lines.append(f"R{number} {rid}: {_clip(row['stance_summary'], budget=140)}")

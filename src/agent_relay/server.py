@@ -12,7 +12,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
-from . import config, observe, runtime, store
+from . import config, debate_control, observe, runtime, store
 
 DEFAULT_PORT = 8765
 RUN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -24,11 +24,12 @@ def _hash(text: str) -> str:
 
 
 class RelayServerState:
-    def __init__(self, *, root: Path, bound_run: Path | None, writable: bool, host: str, port: int):
+    def __init__(self, *, root: Path, bound_run: Path | None, writable: bool, host: str, port: int, panel_control: bool = False):
         self.root = root.resolve()
         self.bound_run = bound_run.resolve() if bound_run else None
         self.bound_run_id = self.bound_run.name if self.bound_run else None
         self.writable = bool(writable and self.bound_run is not None)
+        self.panel_control = bool(panel_control and writable and not bound_run)
         self.host = host
         self.port = port
         self.fallback_from_port: int | None = None
@@ -99,7 +100,7 @@ def _panels(srv):
                 hint += " --role ROLE --file FILE"
             elif step == "resolve-escalation":
                 hint += " --choice {lead,challenger}"
-            rows.append(dict(panel_id=pid, status=status, action=step, command=hint,
+            rows.append(dict(panel_id=pid, status=status, updated_at=state.get("updated_at"), action=step, command=hint,
                              run_id=Path((state.get("execution") or {}).get("run_path") or "").name,
                              r1_total=len(analysts), r1_received=len(analysts) - len(pending)))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -153,7 +154,9 @@ def _panel_detail(srv, pid):
                             for ev in row.get("evidence", [])]
                 entries.append(dict(role_id=role, evidence=evidence,
                                     **m._fields(row, "stance_summary approach_id"),
-                                    **text_lists(row, "recommended_plan risks challenges responses responding_to unresolved")))
+                                    user_answers={qid: val for qid, val in row.get("user_answers", {}).items()
+                                                  if re.fullmatch(r"q[0-9]+", qid) and isinstance(val, str)},
+                                    **text_lists(row, "recommended_plan risks challenges responses responding_to unresolved dispositions")))
         timeline.append(dict(round=n, entries=entries))
     arb = {}
     if st.get("arbitration"):
@@ -167,6 +170,8 @@ def _panel_detail(srv, pid):
         _, spec, _ = panel.verify_locked_spec(ctx.root, pid, reader=lambda p: m.read_text(directory, p))
         spec_summary = "\n".join(spec["recommended_plan"])[:1500]
     return m.redact(dict(panel_id=pid, status=st["status"], current_round=st.get("current_round"),
+                         revision=debate_control.revision(st), paused_from=st.get("paused_from"),
+                         parent_panel=st.get("parent_panel"), interventions=st.get("interventions", []),
                          focus=st.get("focus"), snapshot_date=rec.get("snapshot_date"),
                          analysts=analysts, rounds=timeline, arbitration=arb, spec_summary=spec_summary))
 
@@ -269,6 +274,7 @@ def make_handler(srv_state: RelayServerState):
                     "ok": True,
                     "standalone": True,
                     "writable": srv_state.writable,
+                    "panel_control": srv_state.panel_control,
                     "bound_run_id": srv_state.bound_run_id,
                     "requires_auth": True,
                 })
@@ -357,12 +363,30 @@ def make_handler(srv_state: RelayServerState):
                     "ok": True,
                     "token": srv_state.session_token,
                     "writable": srv_state.writable,
+                    "panel_control": srv_state.panel_control,
                     "bound_run_id": srv_state.bound_run_id,
                 })
                 return
 
             if not self._check_token():
                 self._send_json(401, {"error": "Unauthorized"})
+                return
+            if path == "/api/panel/control":
+                if not srv_state.panel_control:
+                    self._send_json(403, {"error": "Start relay serve --panel-control to enable panel actions"})
+                    return
+                try:
+                    pid = debate_control.control(srv_state.root.parent, data)
+                except store.ConflictError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                except PermissionError:
+                    self._send_json(403, {"error": "Panel access denied"})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except (OSError, KeyError, TypeError, AttributeError, StopIteration, RecursionError):
+                    self._send_json(400, {"error": "Panel unavailable"})
+                else:
+                    self._send_json(200, {"ok": True, "panel_id": pid})
                 return
             if not srv_state.writable:
                 self._send_json(403, {"error": "Read-only server mode (pass a single RUN without --readonly to enable writes)"})
@@ -482,6 +506,7 @@ def create_server(
     root: Path | None = None,
     bound_run: Path | None = None,
     writable: bool = True,
+    panel_control: bool = False,
     port: int | None = None,
 ):
     host = "127.0.0.1"
@@ -490,7 +515,7 @@ def create_server(
     target_port = DEFAULT_PORT if requested_default else int(port)
     if not (0 <= target_port <= 65535):
         raise ValueError(f"Invalid port {target_port}: expected 0..65535")
-    srv_state = RelayServerState(root=eff_root, bound_run=bound_run, writable=writable, host=host, port=target_port)
+    srv_state = RelayServerState(root=eff_root, bound_run=bound_run, writable=writable, panel_control=panel_control, host=host, port=target_port)
     handler_cls = make_handler(srv_state)
     fallback_from: int | None = None
     try:
@@ -511,11 +536,14 @@ def serve_forever(
     root: Path | None = None,
     bound_run: Path | None = None,
     writable: bool = True,
+    panel_control: bool = False,
     port: int | None = None,
     open_browser: bool = False,
 ):
-    httpd, srv_state = create_server(root=root, bound_run=bound_run, writable=writable, port=port)
+    httpd, srv_state = create_server(root=root, bound_run=bound_run, writable=writable, panel_control=panel_control, port=port)
     mode_label = "WRITABLE (scoped to run)" if srv_state.writable else "READ-ONLY"
+    if srv_state.panel_control:
+        mode_label = "PANEL CONTROL (runs read-only)"
     url = f"http://127.0.0.1:{srv_state.port}/?bootstrap={srv_state.bootstrap_code}"
     print(f"agent-relay web dashboard [{mode_label}]", flush=True)
     if srv_state.fallback_from_port is not None:

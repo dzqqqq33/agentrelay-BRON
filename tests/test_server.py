@@ -45,8 +45,8 @@ class ServerTest(unittest.TestCase):
             min_free_gib=0.0,
         )
 
-    def _start_srv(self, bound_run=None, writable=True):
-        httpd, srv_state = server.create_server(root=self.runs, bound_run=bound_run, writable=writable, port=0)
+    def _start_srv(self, bound_run=None, writable=True, panel_control=False):
+        httpd, srv_state = server.create_server(root=self.runs, bound_run=bound_run, writable=writable, port=0, panel_control=panel_control)
         t = Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         self.addCleanup(httpd.shutdown)
@@ -204,6 +204,27 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         headers["X-Relay-Token"] = result["token"]
         return st.port, headers
+
+    def test_panel_control_requires_separate_permission_and_revision(self):
+        from agent_relay import panel, roles
+
+        panel.init_panel(self.base, panel_id="scope", mode="research", repo=self.repo,
+                         brief="check", profile=roles.default_profile())
+        path = "/api/panel/control"
+        port, auth = self._authenticated()
+        self.assertEqual(self._req(port, path, "POST", {}, auth)[0], 403)
+        _, st = self._start_srv(panel_control=True)
+        self.assertFalse(st.writable)
+        headers = {"Origin": f"http://127.0.0.1:{st.port}"}
+        self.assertEqual(self._req(st.port, path, "POST", {}, headers)[0], 401)
+        _, receipt = self._req(st.port, "/api/auth/exchange", "POST", {"bootstrap": st.bootstrap_code}, headers)
+        headers["X-Relay-Token"] = receipt["token"]
+        _, data = self._req(st.port, "/api/panel?id=scope", headers=headers)
+        payload = dict(action="pause", text="new question", id="scope", revision=data["panel"]["revision"])
+        self.assertEqual(self._req(st.port, path, "POST", payload, dict(headers, Origin="null"))[0], 403)
+        self.assertEqual(self._req(st.port, path, "POST", payload, headers)[0], 200)
+        self.assertEqual(self._req(st.port, path, "POST", payload, headers)[0], 409)
+        self.assertEqual(self._req(st.port, "/api/steer", "POST", {}, headers)[0], 403)
 
     def test_serve_with_aliased_parent(self):
         alias = self.base / "var"

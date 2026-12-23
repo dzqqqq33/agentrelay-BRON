@@ -436,7 +436,7 @@ Use an `[aliases]` table in the snapshot to map alternate names to model IDs. Pr
 
 ## Research rounds
 
-Standard panels default to one round. Use `panel init --mode research` for three rounds or `--min-debate-rounds N` to override the count (1–5). Profiles can set `min_debate_rounds` under `[arbitration]`. After blind R1, run `relay panel arbitrate "$PANEL"` to open the next required round. Each analyst submits once per round. A changed R1 discards downstream rounds.
+Standard panels default to one round. Use `panel init --mode research` for three rounds or `--min-debate-rounds N` to override the count (1–5). Profiles can set `min_debate_rounds` under `[arbitration]`. After blind R1, run `relay panel arbitrate "$PANEL"` to open the next required round. Each analyst submits once per round. A changed R1 discards downstream rounds. Moderated panels reject replacing R1 after later submissions.
 
 - R2 and R4 require cross-examination, for example `{"stance_summary":"Check coverage","challenges":["Does the sample exclude failed firms?"]}`.
 - R3 and R5 require ordered responses to every other analyst's challenges, for example `{"stance_summary":"Revise estimate","responses":["Yes, widen the sample."],"unresolved":["Missing filings"],"recommended_plan":["Repeat with delisted firms"]}`. Attach supporting `evidence` using the R1 schema. Keep claims unverified until checked independently.
@@ -444,3 +444,15 @@ Standard panels default to one round. Use `panel init --mode research` for three
 Use `relay panel submit-round "$PANEL" --round "$N" --role "$ROLE" --file "$REPLY"` for each manual or host role and `relay panel run-round "$PANEL" --round "$N"` for external analysts. When all replies arrive, the panel advances automatically. Repeat arbitration after the last round. The separate `challenge-r2` evidence gate still applies. Lock only at `ready_to_lock`.
 
 Open `relay serve` and select a panel in the inbox or Debate menu to compare weights, challenges, evidence, outstanding objections and the locked plan. The read-only timeline refreshes every two seconds without model calls. A server scoped to a single run hides panels.
+
+### Position history and live panel controls
+
+Run `relay serve --panel-control --open` for the authenticated local overview. Select a debate to see each analyst's original and current position, intermediate summaries, objections paired with answers, and remaining disagreement. Legacy records retain their original text. A quoted opening word is a reading aid, never a vote. Later `approach_id` values govern subsequent arbitration. Provide `recommended_plan` when switching. Supply `dispositions` in response order, choosing `accepted`, `partial`, `rejected` or `open`. Explain the reason in each response.
+
+The dashboard updates panel state and shows delivery receipts. The coordinator still runs the usual CLI round commands. No browser operation launches a provider, locks a spec or executes a pipeline. The default overview, `--readonly` and single-run dashboards do not permit these panel actions.
+
+- Direct a question to one analyst or everyone. The UI shows the earliest eligible round after blind R1. If a recipient already submitted, the question moves to the following round. Later rounds see the completed exchange. Do not include secrets.
+- Read `relay panel status "$PANEL" --json` before each submission. For each matching event in `interventions` return one answer in `user_answers`, for example `{"stance_summary":"Updated estimate","responses":["Use the measured rate."],"dispositions":["partial"],"user_answers":{"q1":"Measure marginal savings."}}`. The provider prompt includes eligible questions automatically.
+- Pause blocks new submissions and invalidates in-flight provider results. Existing remote calls may still incur charges. Resume permits fresh dispatch. Stop ends the debate and retains its record under **Include closed**.
+- Extend by one round up to five. New weights must total 100% and apply to this panel only. Re-arbitrate after reweighting. When ready to lock or awaiting escalation, choose a role and supply a rationale for a human decision. Review the selected plan before locking.
+- On a locked panel with remaining rounds, a follow-up creates an independent panel with the original submissions and up to two additional rounds. Use its new ID for subsequent commands. The original spec stays locked.

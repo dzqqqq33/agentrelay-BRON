@@ -554,6 +554,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="open the one-time dashboard URL in the local default browser once bound",
     )
+    p_srv.add_argument("--panel-control", action="store_true", help="enable authenticated human interventions on overview panels only")
     p_srv.add_argument("--readonly", action="store_true", help="disable write actions even when scoped to a single run")
 
     p_demo = sub.add_parser("demo", help="run zero-API-key offline end-to-end demo")
@@ -1342,13 +1343,16 @@ def main(argv: list[str] | None = None) -> int:
                 bound = (runs_root / args.run_id).resolve()
                 if bound.parent != runs_root or bound.name != args.run_id or not (bound / "state.json").is_file():
                     raise ValueError("Unknown run UUID")
-            writable = (bound is not None) and (not args.readonly)
+            if args.panel_control and (args.readonly or bound is not None):
+                raise ValueError("--panel-control requires overview mode without --readonly")
+            writable = (bound is not None or args.panel_control) and not args.readonly
             server.serve_forever(
                 root=runs_root,
                 bound_run=bound,
                 writable=writable,
                 port=args.port,
                 open_browser=args.open_browser,
+                panel_control=args.panel_control,
             )
             return 0
 

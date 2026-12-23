@@ -160,3 +160,39 @@ test('debate opens from inbox, refreshes safely and hides archived panels', asyn
   assert.equal(state.panelId, '');
   assert.equal(body.textContent, '');
 });
+
+test('panel control retains the draft and displays attributed answers safely', async () => {
+  const panel = {panel_id: 'active', status: 'collecting_round', current_round: 3, revision: 'v1',
+    analysts: [{role_id: 'a', model: 'A', initial_weight: .5, effective_weight: .5}],
+    rounds: [{round: 1, entries: [{role_id: 'a', approach_id: 'first', stance_summary: 'baseline'}]},
+      {round: 2, entries: []}, {round: 3, entries: []}]};
+  const requests = [];
+  const {state, element, pollNow} = dashboard(async (url, opts) => {
+    const response = data => ({ok: true, status: 200, json: async () => ({ok: true, ...data})});
+    if (url.startsWith('/api/runs?')) return response({runs: []});
+    if (url === '/api/inbox') return response({panels: [panel], human: [], review: []});
+    if (url === '/api/panel/control') {
+      requests.push(JSON.parse(opts.body));
+      panel.interventions = [{id: 'q1', action: 'ask', round: 3, text: '<b>why?</b>', target: 'a'}];
+      return response({panel_id: 'active'});
+    }
+    return response({panel});
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  state.standalone = state.panelControl = true;
+  await pollNow(true);
+  const input = element('panel-question');
+  input.value = '<b>why?</b>';
+  element('question-target').value = 'a';
+  input.oninput();
+  await pollNow(true);
+  assert.equal(input.value, '<b>why?</b>');
+  await element('debate-controls').onclick({target: {closest: () => ({dataset: {control: 'ask'}})}});
+  assert.equal(requests[0].revision, 'v1');
+  assert.equal(requests[0].target, 'a');
+  assert.equal(input.value, '');
+  panel.rounds[2].entries = [{role_id: 'a', approach_id: 'new', stance_summary: 'revised',
+    user_answers: {q1: 'new evidence'}, responding_to: ['b: point'], responses: ['yes'], dispositions: ['accepted']}];
+  await pollNow(true);
+  assert.match(element('debate-body').innerHTML, /&lt;b&gt;why.*new evidence.*观点演化追踪.*改为 new.*采纳/s);
+});
