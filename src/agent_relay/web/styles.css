@@ -198,3 +198,13 @@ body {
 #unresolved { overflow-wrap: anywhere; }
 .disposition { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
 .disposition input { min-width: 8em; flex: 1; }
+
+#debate { overflow-wrap: anywhere; }
+#debate-select { min-width: 0; max-width: 55%; }
+#debate h3 { margin: 1rem 0 .4rem; font-size: 1em; color: var(--r-accent); }
+.debate-grid { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.debate-grid article { background: var(--r-bg); border: 1px solid var(--r-line); border-radius: 8px; padding: .75rem; }
+.debate-grid progress { width: 100%; height: .45rem; accent-color: var(--r-accent); }
+#debate-body p { white-space: pre-wrap; margin: .45rem 0; }
+#debate-body ul { margin: .25rem 0 .6rem; padding-left: 1.2rem; }
+#debate-body small { color: var(--r-fg-muted); }

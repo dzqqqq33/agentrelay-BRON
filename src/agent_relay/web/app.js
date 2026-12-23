@@ -212,20 +212,92 @@
   const terminalPanels = new Set(['launch_failed', 'failed', 'completed', 'accepted', 'landed',
     'archived', 'closed', 'cancelled', 'stopped']);
 
-  function renderInbox(data) {
-    if (!state.includeAll) {
-      const ids = new Set(state.runs.map(r => r.id));
-      const visible = item => ids.has(item.id) && (item.next !== 'closed' || item.sync_status === 'failed');
-      data = {
-        human: data.human.filter(visible),
-        review: data.review.filter(visible),
-        panels: data.panels.filter(p => {
-          const id = p.run_id || p.run_path?.split('/').filter(Boolean).pop();
-          return !terminalPanels.has(p.status) && (p.status !== 'spec_locked' || !id || ids.has(id));
-        }),
-      };
+  function renderDebate(panel) {
+    const target = $('debate-body');
+    const pct = value => (100 * value).toFixed(1) + '%';
+    const list = (title, items) => items?.length
+      ? `<strong>${title}</strong><ul>${items.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+    function stance(row) {
+      if (!row) return '<p class="muted">Awaiting submission</p>';
+      const evidence = (row.evidence || []).map(e => {
+        const checked = e.verified && e.checked_by && e.checked_by !== e.submitted_by;
+        const label = checked ? 'Checked by ' + e.checked_by : e.verified ? 'Self-reported' : 'Unverified';
+        return `<li><b>${esc(label)}</b> · ${esc(e.claim)} <small>${esc(e.type)} · ${esc(e.ref)}</small></li>`;
+      }).join('');
+      const replies = row.responses?.map((answer, i) => {
+        const point = row.responding_to?.[i];
+        return point ? point + ' → ' + answer : answer;
+      });
+      return `<p>${esc(row.stance_summary)}</p>` +
+        list('Plan', row.recommended_plan) + list('Risks', row.risks) +
+        list('Challenges', row.challenges) + list('Responses', replies) +
+        list('Open points', row.unresolved) + (evidence ? `<strong>Evidence</strong><ul>${evidence}</ul>` : '');
     }
-    if (!data.panels.some(p => p.panel_id === state.panelId)) state.panelId = '';
+    const cards = render => '<div class="debate-grid">' + panel.analysts.map(a =>
+      `<article><strong>${esc(a.model || a.provider)}</strong> <small>${esc(a.role_id)}</small>${render(a)}</article>`
+    ).join('') + '</div>';
+    const arb = panel.arbitration || {};
+    const html = `<p>${esc(panel.status)} · ${esc(panel.focus || 'profile weights')} ${esc(panel.snapshot_date)}</p>` +
+      cards(a => `<p>${pct(a.initial_weight)} → <b>${pct(a.effective_weight)}</b> · ${esc(a.source)}
+        ${a.unranked ? '<mark>unranked</mark>' : ''}</p><progress max="1" value="${Number(a.effective_weight)}"></progress>`) +
+      panel.rounds.map(r => `<h3>Round ${Number(r.round)}${r.round === panel.current_round ? ' · Live' : ''}</h3>` +
+        cards(a => stance(r.entries.find(e => e.role_id === a.role_id)))).join('') +
+      (arb.decision ? `<h3>Decision · ${esc(arb.decision)}</h3><p>${esc(arb.adopted_approach)} ${esc(arb.rationale)}</p>` : '') +
+      list('Adopted plan', arb.adopted_plan) + list('Unresolved', arb.unresolved) +
+      list('Minority opinions', arb.minority_dissent?.map(d => d.role_id + ' · ' + d.stance_summary)) +
+      (panel.spec_summary ? `<h3>Locked spec.md</h3><p>${esc(panel.spec_summary)}</p>` : '');
+    if (target.dataset.html !== html) {
+      target.innerHTML = html;
+      target.dataset.html = html;
+    }
+  }
+
+  function clearDebate(message = '') {
+    const target = $('debate-body');
+    target.dataset.html = '';
+    target.textContent = message;
+  }
+
+  async function pollDebate(version) {
+    const id = state.panelId;
+    if (!id) return;
+    try {
+      const data = await (await apiFetch('/api/panel?' + new URLSearchParams({id}))).json();
+      if (version !== state.pollVersion || id !== state.panelId) return;
+      if (!data.ok || data.panel?.panel_id !== id) throw new Error();
+      renderDebate(data.panel);
+    } catch {
+      if (version === state.pollVersion && id === state.panelId) clearDebate('Panel unavailable');
+    }
+  }
+
+  function renderInbox(data) {
+    const ids = new Set(state.runs.map(r => r.id));
+    const visible = item => state.includeAll || (ids.has(item.id) && (item.next !== 'closed' || item.sync_status === 'failed'));
+    const visiblePanel = p => {
+      const id = p.run_id || p.run_path?.split('/').filter(Boolean).pop();
+      return state.includeAll || (!terminalPanels.has(p.status) && (p.status !== 'spec_locked' || !id || ids.has(id)));
+    };
+    const choices = (data.all_panels || data.panels).filter(visiblePanel);
+    data = {human: data.human.filter(visible), review: data.review.filter(visible), panels: data.panels.filter(visiblePanel)};
+    if (!choices.some(p => p.panel_id === state.panelId)) {
+      state.panelId = '';
+      clearDebate();
+    }
+    $('debate').classList.toggle('hidden', !choices.length);
+    const picker = $('debate-select');
+    const options = '<option value="">Select a panel</option>' + choices.map(p =>
+      `<option value="${esc(p.panel_id)}">${esc(p.panel_id)} · ${esc(p.status)}</option>`).join('');
+    if (picker.dataset.html !== options) {
+      picker.innerHTML = options;
+      picker.dataset.html = options;
+    }
+    picker.value = state.panelId;
+    picker.onchange = event => {
+      state.panelId = event.target.value;
+      clearDebate();
+      pollNow(true);
+    };
     const groups = [['human', 'Human decision'], ['review', 'Review'], ['panels', 'Advance panel']];
     const count = groups.reduce((n, [key]) => n + data[key].length, 0);
     $('inbox').classList.remove('hidden');
@@ -254,8 +326,14 @@
     list.onclick = event => {
       const button = event.target.closest('button');
       if (!button) return;
+      clearDebate();
       state.panelId = button.dataset.panel || '';
       hint();
+      if (state.panelId) {
+        picker.value = state.panelId;
+        $('debate').scrollIntoView?.({block: 'nearest'});
+        return pollNow(true);
+      }
       if (button.dataset.run) {
         if (button.dataset.run !== state.selectedId) selectRun(button.dataset.run);
         renderRunSelect();
@@ -603,6 +681,8 @@
         if (!inbox.ok) throw new Error('Inbox unavailable');
         state.inbox = inbox;
         renderInbox(inbox);
+        await pollDebate(version);
+        if (version !== state.pollVersion) return;
       }
       $('mode-badge').textContent = `● 2s live · ${state.writable ? 'writable' : 'read-only'}`;
     } catch {

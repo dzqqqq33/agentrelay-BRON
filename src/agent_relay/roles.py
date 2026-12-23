@@ -196,6 +196,7 @@ class ArbitrationPolicy:
     mode: str = "evidence_weighted"
     hard_evidence_types: tuple[str, ...] = DEFAULT_HARD_EVIDENCE_TYPES
     max_challenge_rounds: int = 1
+    min_debate_rounds: int = 1
 
     def __post_init__(self) -> None:
         if self.mode not in ARBITRATION_MODES:
@@ -203,6 +204,8 @@ class ArbitrationPolicy:
         self.hard_evidence_types = tuple(str(x).strip() for x in self.hard_evidence_types if str(x).strip())
         if not self.hard_evidence_types:
             raise ValueError("ArbitrationPolicy.hard_evidence_types must not be empty")
+        if type(self.min_debate_rounds) is not int or not 1 <= self.min_debate_rounds <= 5:
+            raise ValueError("min_debate_rounds must be an integer from 1 to 5")
         self.max_challenge_rounds = int(self.max_challenge_rounds)
         if self.max_challenge_rounds < 0:
             raise ValueError("ArbitrationPolicy.max_challenge_rounds must be >= 0")
@@ -212,6 +215,7 @@ class ArbitrationPolicy:
             "mode": self.mode,
             "hard_evidence_types": list(self.hard_evidence_types),
             "max_challenge_rounds": self.max_challenge_rounds,
+            "min_debate_rounds": self.min_debate_rounds,
         }
 
     @classmethod
@@ -221,6 +225,7 @@ class ArbitrationPolicy:
         return cls(
             mode=data.get("mode", "evidence_weighted"),
             hard_evidence_types=tuple(data.get("hard_evidence_types") or DEFAULT_HARD_EVIDENCE_TYPES),
+            min_debate_rounds=data.get("min_debate_rounds", 1),
             max_challenge_rounds=int(data.get("max_challenge_rounds", 1)),
         )
 
@@ -613,7 +618,7 @@ def format_roles_table(prof: WorkflowProfile) -> str:
     lead_id = prof.lead_analyst.role_id
     lines = [
         f"Profile: {prof.name}",
-        f"Arbitration: mode={prof.arbitration.mode} | max_challenge_rounds={prof.arbitration.max_challenge_rounds} "
+        f"Arbitration: mode={prof.arbitration.mode} | min_debate_rounds={prof.arbitration.min_debate_rounds} | max_challenge_rounds={prof.arbitration.max_challenge_rounds} "
         f"| hard_evidence={','.join(prof.arbitration.hard_evidence_types)}",
         f"ExecutionBackend: kind={prof.execution_backend.kind} | verify={prof.execution_backend.verify_policy} "
         f"| helper={prof.execution_backend.helper_policy} | sandbox={prof.execution_backend.sandbox}",

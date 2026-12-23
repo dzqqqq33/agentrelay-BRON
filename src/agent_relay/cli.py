@@ -380,6 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--force", action="store_true")
     check.add_argument("--json", dest="as_json", action="store_true")
 
+    sync = wsub.add_parser("sync", help="download and atomically merge benchmark scores")
+    sync.add_argument("--source", choices=("aa", "url"), default="aa")
+    sync.add_argument("--url")
+    sync.add_argument("--output", type=Path)
+    sync.add_argument("--json", dest="as_json", action="store_true")
+
     p_wcat = wsub.add_parser("categories", help="list the 6 standard capability focus categories")
     p_wcat.add_argument("--profile", type=Path, help="optional roles.toml/.json profile to preview per-category scores & weights")
     p_wcat.add_argument("--override", action="append", default=[], help="optional role overrides applied before preview")
@@ -418,6 +424,18 @@ def build_parser() -> argparse.ArgumentParser:
     nsub = p_panel.add_subparsers(dest="nop", required=True)
 
     p_ninit = nsub.add_parser("init", parents=[p_state_root], help="initialize a new blind analysis panel")
+    p_ninit.add_argument("--mode", choices=("standard", "research"), default="standard")
+    p_ninit.add_argument("--min-debate-rounds", type=int, choices=range(1, 6))
+    submit = nsub.add_parser("submit-round", parents=[p_state_root], help="record one analyst's debate response")
+    run_round = nsub.add_parser("run-round", parents=[p_state_root], help="run pending external analysts")
+    for command in (submit, run_round):
+        command.add_argument("panel_id")
+        command.add_argument("--round", dest="round_number", type=int, choices=range(2, 6), required=command is submit)
+        command.add_argument("--json", dest="as_json", action="store_true")
+    submit.add_argument("--file", type=Path, required=True)
+    submit.add_argument("--role", required=True)
+    submit.add_argument("--checked-by")
+    run_round.add_argument("--roles", action="append")
     p_ninit.add_argument("--brief", required=True, help="brief text or path to brief file")
     p_ninit.add_argument("--repo", type=Path, required=True, help="target repository path")
     p_ninit.add_argument("--owner", dest="owner_id", help="optional partner owner ID")
@@ -1104,6 +1122,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "weights":
+            if args.wop == "sync":
+                result = weights.sync_benchmarks(source=args.source, url=args.url, output=args.output)
+                print(json.dumps(result, ensure_ascii=False) if args.as_json else
+                      f"Synced {result['synced']} models from {result['source']} to {result['output']}")
+                return 0
+
             if args.wop == "check":
                 path = roles.load_profile(args.profile).benchmarks.file if args.profile else args.benchmarks
                 doc = weights.load_benchmarks(path)
@@ -1204,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.nop == "init":
                 res = panel.init_panel(
                     sroot,
+                    mode=args.mode, min_debate_rounds=args.min_debate_rounds,
                     brief=args.brief,
                     repo=args.repo,
                     owner_id=args.owner_id,
@@ -1227,6 +1252,13 @@ def main(argv: list[str] | None = None) -> int:
             elif args.nop == "run-r1":
                 role_list = [x.strip() for item in (args.roles or []) for x in item.split(",") if x.strip()]
                 res = panel.run_r1(sroot, args.panel_id, role_ids=role_list or None)
+            elif args.nop == "submit-round":
+                res = panel.submit_round(sroot, args.panel_id, round_number=args.round_number,
+                                         role_id=args.role, checked_by=args.checked_by,
+                                         payload=json.loads(args.file.read_text(encoding="utf-8")))
+            elif args.nop == "run-round":
+                selected = [r.strip() for arg in args.roles or [] for r in arg.split(",") if r.strip()]
+                res = panel.run_round(sroot, args.panel_id, round_number=args.round_number, role_ids=selected)
             elif args.nop == "arbitrate":
                 res = panel.arbitrate(sroot, args.panel_id, auto_r2=args.auto_r2)
             elif args.nop == "challenge-r2":

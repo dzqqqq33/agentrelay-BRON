@@ -232,16 +232,19 @@ When a design or engineering decision involves **2 or more models** (e.g., Host 
      ```
    - `relay weights` projects benchmark scores through temperature Softmax clamped to `[0.15, 0.80]` (`sum == 1.0`), marks missing models `unranked` honestly, and assigns `authority="lead"` dynamically to the highest scorer.
 2. **Run blind R1 & tiered evidence-weighted arbitration**:
+   For industry research, add `--mode research` to the example below. Set `CURRENT_MODEL` to the actual host model ID. Use unbound `relay serve` to inspect the live debate.
    ```bash
    PANEL=$(relay panel init --json \
      --brief brief.md --repo /path/to/repo --owner "$OWNER_ID" \
+     --override "analysis.host=host:${CURRENT_MODEL:?set the actual host model}:none" \
      --profile configs/roles.example.toml --focus coding | \
      python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
    relay panel submit-r1 "$PANEL" --role analysis.host --file host_r1.json
    relay panel run-r1 "$PANEL"
    relay panel arbitrate "$PANEL"
    ```
-   - Subjective divergence resolves immediately to the highest-weight camp / dynamic Lead while keeping minority dissent and risks in the locked spec watchlist.
+   - In `collecting_round`, submit the host position with `relay panel submit-round "$PANEL" --round "$N" --role analysis.host --file "$REPLY"`, then `relay panel run-round "$PANEL" --round "$N"`. Require R2 cross-examination of assumptions and R3 point-by-point answers with additional evidence, even on unanimous R1. Record unresolved objections. Run `relay panel arbitrate "$PANEL"` again. See [round payloads](../../docs/reference.md#research-rounds).
+   - After the required rounds, subjective divergence resolves to the highest-weight camp / dynamic Lead while keeping minority dissent and risks in the locked spec watchlist.
    - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` + `ref`) from a lower-weight analyst automatically triggers 1 targeted R2 challenge (`relay panel challenge-r2 "$PANEL"`), escalating to `relay panel resolve-escalation` only on deadlock.
 3. **Lock spec & hand off to `relay pipeline`**:
    ```bash

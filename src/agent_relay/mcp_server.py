@@ -223,7 +223,7 @@ _PRIVATE = re.compile(
     r"repo|worktree|session_id)(?:_|$)"
 )
 _ASSIGNMENT = re.compile(
-    r"""(?i)\b(?:[\w-]{0,100}(?:token|secret|password|passwd|api[_-]?key|private_key)|"""
+    r"""(?i)\b(?:[\w-]{0,100}(?:passwd|private_key)|"""
     r"""authorization|cookie)["']?\s*[:=]\s*(?:bearer\s+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"""
 )
 _CREDENTIAL = re.compile(r"(?i)\bbearer\s+\S+|(?<=://)[^\s/@]+@|-----BEGIN [^-]*PRIVATE KEY-----.*?"

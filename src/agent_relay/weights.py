@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 
-from . import config, roles, store
+from . import config, rankings, roles, store
 
 BENCHMARK_CATEGORIES: tuple[str, ...] = (
     "overall",
@@ -226,6 +226,7 @@ def _validate_benchmark_doc(raw: dict, *, source_label: str) -> dict:
         "defaults": defaults,
         "categories": categories,
         "models": models_clean,
+        "aliases": rankings.aliases(raw.get("aliases", {})),
     }
 
 
@@ -339,7 +340,7 @@ def load_benchmarks(path: Path | str | None = None) -> dict:
     return _validate_benchmark_doc(raw, source_label=str(target))
 
 
-def _lookup_model_entry(models_table: dict[str, dict], model_name: str | None) -> tuple[str | None, dict | None]:
+def _lookup_model_entry(models_table: dict[str, dict], model_name: str | None, aliases=None) -> tuple[str | None, dict | None]:
     if not model_name or not isinstance(model_name, str):
         return None, None
     cleaned = model_name.strip()
@@ -347,11 +348,8 @@ def _lookup_model_entry(models_table: dict[str, dict], model_name: str | None) -
         return None, None
     if cleaned in models_table:
         return cleaned, models_table[cleaned]
-    low = cleaned.lower()
-    for k, v in models_table.items():
-        if k.lower() == low:
-            return k, v
-    return None, None
+    match = rankings.lookup(models_table, aliases).get(rankings.key(cleaned))
+    return match, models_table.get(match)
 
 
 def _softmax_bounded_simplex(
@@ -463,7 +461,7 @@ def recommend_weights(
     raw_items: list[dict] = []
     ranked_scores: list[float] = []
     for a in analysts:
-        matched_key, entry = _lookup_model_entry(models_table, a.model)
+        matched_key, entry = _lookup_model_entry(models_table, a.model, doc.get("aliases"))
         score = _composite_score(entry, cats) if entry is not None else None
         if score is not None:
             ranked_scores.append(score)
@@ -527,6 +525,7 @@ def recommend_weights(
         "categories": cats,
         "snapshot_date": doc["meta"].get("snapshot_date"),
         "benchmarks_source": doc["source"],
+        "benchmark_sources": doc["meta"].get("sources", []),
         "freshness": check_benchmarks_freshness(doc, mark_checked=mark_checked),
         "temperature": eff_t,
         "min_weight": applied_min,
@@ -646,6 +645,11 @@ def _render_benchmarks_toml(doc: dict) -> str:
         desc = categories.get(cat, DEFAULT_CATEGORY_DESCRIPTIONS[cat])
         lines.append(f"{cat} = {_toml_quote(str(desc))}")
 
+    if doc.get("aliases"):
+        lines.extend(["", "[aliases]"])
+        for alias, target in sorted(doc["aliases"].items()):
+            lines.append(f"{_toml_quote(alias)} = {_toml_quote(target)}")
+
     for mname in sorted(models.keys()):
         entry = models[mname]
         lines.append("")
@@ -672,10 +676,31 @@ def update_benchmarks(
     if not src_path.is_file():
         raise FileNotFoundError(f"Update JSON file not found: {src_path}")
     raw_update = json.loads(src_path.read_text(encoding="utf-8"))
+    target = Path(output).expanduser()
+    base = load_benchmarks(base_path or (target if target.is_file() else None))
+    return _merge_benchmarks(raw_update, base, output, src_path)
+
+
+def sync_benchmarks(*, source="aa", url=None, output=None):
+    target = Path(output).expanduser() if output else config.relay_home() / "benchmarks.toml"
+    base = load_benchmarks(target) if target.exists() else {
+        "meta": {}, "models": {}, "categories": {}, "defaults": {},
+    }
+    data, credit = rankings.download(source, url)
+    names = rankings.lookup(base["models"], base.get("aliases"))
+    models = {}
+    for name, entry in data.items():
+        model = name if name in base["models"] else names.get(rankings.key(name), name)
+        models.setdefault(model, {}).update(entry)
+    patch = {"meta": {"snapshot_date": date.today().isoformat(), "sources": [credit]}, "models": models}
+    result = _merge_benchmarks(patch, base, target, credit)
+    return dict(result, synced=len(models), source=credit)
+
+
+def _merge_benchmarks(raw_update, base, output, src_path):
     if not isinstance(raw_update, dict):
         raise ValueError("Update JSON root must be an object")
 
-    base = load_benchmarks(base_path)
     merged_meta = dict(base["meta"])
     if isinstance(raw_update.get("meta"), dict):
         merged_meta.update(raw_update["meta"])
@@ -730,6 +755,7 @@ def update_benchmarks(
             "defaults": merged_defaults,
             "categories": merged_categories,
             "models": merged_models,
+            "aliases": {**base.get("aliases", {}), **rankings.aliases(raw_update.get("aliases", {}))},
         },
         source_label=str(src_path),
     )
@@ -782,7 +808,7 @@ def format_benchmarks_table(doc: dict, *, focus: str | None = None, model: str |
     cats = parse_focus(focus) if focus else list(BENCHMARK_CATEGORIES)
     models = doc["models"]
     if model:
-        mk, entry = _lookup_model_entry(models, model)
+        mk, entry = _lookup_model_entry(models, model, doc.get("aliases"))
         if not mk or entry is None:
             raise ValueError(f"Model {model!r} not found in benchmarks ({doc['source']})")
         rows = [(mk, entry)]

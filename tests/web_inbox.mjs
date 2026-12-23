@@ -125,3 +125,38 @@ test('active view clears closed runs and stale panel commands but keeps failed s
   assert.match(element('run-select').innerHTML, /No runs/);
   assert.doesNotMatch(element('inbox-list').innerHTML, /data-panel="current"|failed/);
 });
+
+test('debate opens from inbox, refreshes safely and hides archived panels', async () => {
+  const panel = {panel_id: 'study', status: 'collecting_round', current_round: 2,
+    analysts: [{role_id: 'a', model: 'Peer <model>', initial_weight: .5, effective_weight: .6,
+      source: 'scores', unranked: true}],
+    rounds: [{round: 1, entries: [{role_id: 'a', stance_summary: '<script>unsafe</script>',
+      evidence: [{verified: true, checked_by: 'auditor', claim: 'fact'}]}]}]};
+  let requests = 0;
+  const {state, element, pollNow} = dashboard(async url => ({ok: true, json: async () => {
+    if (url.startsWith('/api/runs?')) return {ok: true, runs: []};
+    if (url === '/api/inbox') return {ok: true, panels: [panel], human: [], review: []};
+    assert.equal(url, '/api/panel?id=study');
+    requests++;
+    return {ok: true, panel};
+  }}));
+  await new Promise(resolve => setImmediate(resolve));
+  state.standalone = true;
+  state.includeAll = false;
+  await pollNow(true);
+  await element('inbox-list').onclick({target: {closest: () => ({dataset: {panel: 'study'}})}});
+  const body = element('debate-body');
+  assert.match(body.innerHTML, /50.0% → .*60.0%.*scores/s);
+  assert.match(body.innerHTML, /unranked.*&lt;script&gt;.*Checked by auditor/s);
+  assert.doesNotMatch(body.innerHTML, /<script>|<model>/);
+  panel.rounds.push({round: 3, entries: [{role_id: 'a', responses: ['rebuttal']}]});
+  panel.arbitration = {decision: 'consensus', unresolved: ['sample size']};
+  panel.spec_summary = 'locked plan';
+  await pollNow();
+  assert.match(body.innerHTML, /Round 3.*rebuttal.*consensus.*sample size.*locked plan/s);
+  panel.status = 'archived';
+  await pollNow();
+  assert.equal(requests, 2);
+  assert.equal(state.panelId, '');
+  assert.equal(body.textContent, '');
+});

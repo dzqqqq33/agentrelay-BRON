@@ -221,6 +221,46 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(store.load(physical / "folders/runs" / run.name)["steering"][0]["body"], "note")
 
+    def test_live_debate_scope_and_evidence(self):
+        from agent_relay import panel, roles
+        port, headers = self._authenticated()
+        url = "/api/panel?id=study"
+        self.assertEqual(self._req(port, url)[0], 401)
+        bound, auth = self._authenticated(self.run)
+        self.assertEqual(self._req(bound, url, headers=auth)[0], 403)
+        prof = roles.default_profile()
+        panel.init_panel(self.base, brief="private brief", repo=self.repo, panel_id="study",
+                         profile=prof, mode="research", focus="overall")
+        def detail():
+            code, body = self._req(port, url, headers=headers)
+            self.assertEqual(code, 200, body)
+            self.assertNotIn("private brief", str(body))
+            return body["panel"]
+
+        self.assertAlmostEqual(sum(a["effective_weight"] for a in detail()["analysts"]), 1)
+        for role in prof.analysts:
+            payload = dict(approach_id="primary_plan", stance_summary="same", recommended_plan=["plan"],
+                           files_to_change=[], invariants=[], risks=[], proposed_verify_cmd="", confidence=.8,
+                           evidence=[dict(claim="tested", type="test_output", ref="suite", verified=True)])
+            panel.submit_r1(self.base, "study", role_id=role.role_id, payload=payload, checked_by="auditor")
+        panel.arbitrate(self.base, "study")
+        self.assertEqual(detail()["current_round"], 2)
+        for n, field in [(2, "challenges"), (3, "responses")]:
+            for role in prof.analysts:
+                panel.submit_round(self.base, "study", role_id=role.role_id, round_number=n,
+                                   payload={"stance_summary": "review", field: ["point"], "unresolved": ["gap"]})
+        panel.arbitrate(self.base, "study")
+        panel.lock_spec(self.base, "study")
+        live = detail()
+        self.assertEqual(live["spec_summary"], "plan")
+        self.assertIn("gap", str(live["arbitration"]["unresolved"]))
+        self.assertEqual(live["rounds"][0]["entries"][0]["evidence"][0]["checked_by"], "auditor")
+        self.assertEqual(live["rounds"][2]["entries"][0]["responses"], ["point"])
+        spec = self.base / "panels/study/spec.md"
+        spec.unlink()
+        spec.symlink_to(self.base / "panels/study/brief.md")
+        self.assertIn(self._req(port, url, headers=headers)[0], (400, 403))
+
     def test_inbox_scope_and_panel_phases(self):
         from agent_relay import panel, roles
         port, headers = self._authenticated()

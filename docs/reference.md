@@ -26,11 +26,11 @@ The Codex + DeepSeek example uses Codex CLI for execution and review. With only 
 
 Run `relay roles show` to see the active source and preferences. `relay roles save-default --no-ask-focus` reuses the current template and skips future weighting questions. `--ask-focus` restores the optional one-round question. Older profiles default to `ask_focus = true`. Say “直接默认” to skip it once. These preferences guide conversation. The CLI stays non-interactive.
 
-The following command saves the same template from the checkout.
+Set `CURRENT_MODEL` to the actual model ID reported by your host before saving this template. Refresh the override when the host changes.
 
 ```bash
 relay roles save-default --profile configs/codex-deepseek.example.toml \
-  --override analysis.lead=host:host-session:none --override analysis.lead.authority=lead \
+  --override "analysis.lead=host:${CURRENT_MODEL:?set the actual host model}:none" --override analysis.lead.authority=lead \
   --override analysis.challenger.authority=challenger --override execution.worker=::medium \
   --focus overall --no-ask-focus
 relay roles show
@@ -419,3 +419,28 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
   - [configs/providers.example.toml](../configs/providers.example.toml) — provider endpoints & secret env mapping.
   - [configs/roles.example.toml](../configs/roles.example.toml) — modular multi-agent roles (`separate_session` & `in_session_subagent` modes).
   - [configs/benchmarks.example.toml](../configs/benchmarks.example.toml) — date-stamped 6-category public model benchmark snapshot.
+
+## Benchmark refresh
+
+Run `relay weights sync --source aa --json` with `ARTIFICIAL_ANALYSIS_API_KEY` in the environment for the paginated [Artificial Analysis API](https://artificialanalysis.ai/data-api/docs). Use `--source url --url "$URL"` for a public JSON list or a `data` array. The custom endpoint receives no AA key. The default output is `~/.agent-relay/benchmarks.toml`. A failed download leaves the prior snapshot untouched.
+
+Without a key, look up public scores in a browser. Replace the illustrative date, model and scores below with observed values and cite the exact source. Save the JSON outside the repository.
+
+```json
+{"meta":{"snapshot_date":"2025-01-01","sources":["https://artificialanalysis.ai/"]},"models":{"example-model":{"overall":55,"reasoning":48}}}
+```
+
+Run `relay weights update --from-json "$PATCH" --output ~/.agent-relay/benchmarks.toml` and repeat the recommendation. Intelligence, coding and math indices map to overall, coding and reasoning. Other dimensions require corresponding evaluations. Missing values preserve prior scores when present. A snapshot date records the refresh date, not the age of every retained metric.
+
+Use an `[aliases]` table in the snapshot to map alternate names to model IDs. Provider prefixes, date suffixes, case and punctuation are ignored in matching. Built-ins include `ds`, `deepseek-r1`, `deepseek-v3` and `kimi`.
+
+## Research rounds
+
+Standard panels default to one round. Use `panel init --mode research` for three rounds or `--min-debate-rounds N` to override the count (1–5). Profiles can set `min_debate_rounds` under `[arbitration]`. After blind R1, run `relay panel arbitrate "$PANEL"` to open the next required round. Each analyst submits once per round. A changed R1 discards downstream rounds.
+
+- R2 and R4 require cross-examination, for example `{"stance_summary":"Check coverage","challenges":["Does the sample exclude failed firms?"]}`.
+- R3 and R5 require ordered responses to every other analyst's challenges, for example `{"stance_summary":"Revise estimate","responses":["Yes, widen the sample."],"unresolved":["Missing filings"],"recommended_plan":["Repeat with delisted firms"]}`. Attach supporting `evidence` using the R1 schema. Keep claims unverified until checked independently.
+
+Use `relay panel submit-round "$PANEL" --round "$N" --role "$ROLE" --file "$REPLY"` for each manual or host role and `relay panel run-round "$PANEL" --round "$N"` for external analysts. When all replies arrive, the panel advances automatically. Repeat arbitration after the last round. The separate `challenge-r2` evidence gate still applies. Lock only at `ready_to_lock`.
+
+Open `relay serve` and select a panel in the inbox or Debate menu to compare weights, challenges, evidence, outstanding objections and the locked plan. The read-only timeline refreshes every two seconds without model calls. A server scoped to a single run hides panels.

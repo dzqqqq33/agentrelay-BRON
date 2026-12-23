@@ -12,10 +12,23 @@ import time
 VERIFY_LOG_LIMIT = 256 * 1024
 _SECRET_ENV = re.compile(r"^GIT_|TOKEN$|API_?KEY|SECRET|PASSWORD|PRIVATE_KEY|BEARER", re.I)
 _SECRET_VALUE = re.compile(
-    r"\b(?:sk-[\w-]{12,}|ghp_\w{20,}|github_pat_\w{20,}|AIza[\w-]{20,})\b"
-    r"|\b(?:[\w-]{0,64}(?:token|api[_-]?key|secret|password)|bearer)[\"']?(?:\s*[=:]\s*|\s+)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.I,
+    r"\b(?:sk-|ghp_|github_pat_|AIza|AKIA|eyJ)[\w.+/=-]{6,}"
+    r"|\bbearer[ \t]+\S+"
+    r"""|\b[\w-]{0,64}(?:token|api[_-]?key|secret|password)["']?[ \t]*[:=][ \t]*"""
+    r"""(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)""", re.I,
 )
+
+
+def _mask_value(match):
+    raw = match.group("value")
+    if raw is not None:
+        value = raw.strip("\"'")
+        if re.fullmatch(r"\d+(?:\.\d+)?[kKmM]?", value):
+            return match[0]
+        if not re.match(r"(?:sk-|ghp_|github_pat_|AIza|AKIA|eyJ)", value, re.I):
+            if len(value) < 8 or (value.isalpha() and len(value) < 16 and value.islower()):
+                return match[0]
+    return "[REDACTED_SECRET]"
 
 
 _HEADER = re.compile(r"\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[^\r\n]*", re.I)
@@ -26,7 +39,7 @@ def redact(text):
     for key, value in os.environ.items():
         if value and len(value) >= 6 and _SECRET_ENV.search(key) and not key.upper().startswith("GIT_"):
             text = text.replace(value, "[REDACTED_SECRET]")
-    return config.redact_secrets(_SECRET_VALUE.sub("[REDACTED_SECRET]", text))
+    return config.redact_secrets(_SECRET_VALUE.sub(_mask_value, text))
 
 
 def _stop_group(proc):

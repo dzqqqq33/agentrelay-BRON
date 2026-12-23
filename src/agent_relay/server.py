@@ -83,17 +83,92 @@ def _panels(srv):
                 step = "arbitrate" if not pending else "run-r1"
                 if pending and all(a.get("provider") in ("host", "manual") for a in pending):
                     step = "submit-r1"
+            number = state.get("current_round")
+            if status == "collecting_round":
+                step = "arbitrate"
+                if number:
+                    entries = state["rounds"].get(str(number), {})
+                    waiting = [a for a in analysts if a["role_id"] not in entries]
+                    manual = all(a["provider"] in ("host", "manual") for a in waiting)
+                    step = "submit-round" if manual else "run-round"
             group = "pipeline" if step == "execute" else "panel"
             hint = f"relay {group} {step} {pid}" if step else None
+            if step == "submit-round":
+                hint += f" --round {number} --role ROLE --file FILE"
             if step == "submit-r1":
                 hint += " --role ROLE --file FILE"
             elif step == "resolve-escalation":
                 hint += " --choice {lead,challenger}"
             rows.append(dict(panel_id=pid, status=status, action=step, command=hint,
+                             run_id=Path((state.get("execution") or {}).get("run_path") or "").name,
                              r1_total=len(analysts), r1_received=len(analysts) - len(pending)))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue
     return rows
+
+
+def _panel_detail(srv, pid):
+    from . import mcp_server as m, panel, roles
+
+    if srv.bound_run:
+        raise PermissionError("Run-scoped session")
+    ctx = m.Context(srv.root.parent, "readonly", None)
+    st = m._read_panel(ctx, pid)
+    directory = ctx.root / "panels" / pid
+    prof = roles.WorkflowProfile.from_dict(st["profile"])
+    weights = prof.normalized_weights()
+    rec = st.get("weight_recommendation") or {}
+    source = Path(rec.get("benchmarks_source") or "profile").name
+    if rec.get("benchmark_sources"):
+        source = ", ".join(rec["benchmark_sources"])
+    analysts = [
+        dict(role_id=a.role_id, model=a.model, provider=a.provider,
+             initial_weight=st.get("initial_weights", weights)[a.role_id],
+             effective_weight=weights[a.role_id], source=source,
+             unranked=a.role_id in rec.get("unranked_roles", []))
+        for a in prof.analysts
+    ]
+    first = {}
+    for role, meta in st["r1_submissions"].items():
+        raw = json.loads(m.read_text(ctx.root, m._r1_path(ctx, directory, role)))
+        digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+        if meta.get("checked_by") and digest != meta.get("submission_digest"):
+            raise ValueError("Checked submission changed")
+        item = panel.validate_r1_payload(raw)
+        panel._attribute(item["evidence"], role, meta.get("checked_by"))
+        first[role] = item
+
+    def text_lists(row, names):
+        return {name: [v for v in row[name] if isinstance(v, str)]
+                for name in names.split() if isinstance(row.get(name), list)}
+
+    timeline = []
+    for n in range(1, prof.arbitration.min_debate_rounds + 1):
+        rows = first if n == 1 else st["rounds"].get(str(n), {})
+        entries = []
+        for role in weights:
+            if role in rows:
+                row = rows[role]
+                evidence = [m._fields(ev, "claim type ref verified submitted_by checked_by")
+                            for ev in row.get("evidence", [])]
+                entries.append(dict(role_id=role, evidence=evidence,
+                                    **m._fields(row, "stance_summary approach_id"),
+                                    **text_lists(row, "recommended_plan risks challenges responses responding_to unresolved")))
+        timeline.append(dict(round=n, entries=entries))
+    arb = {}
+    if st.get("arbitration"):
+        raw = json.loads(m.read_text(ctx.root, directory / "arbitration.json"))
+        arb = m._fields(raw, "decision status adopted_approach rationale")
+        arb.update(text_lists(raw, "adopted_plan unresolved"))
+        arb["minority_dissent"] = [m._fields(d, "role_id approach_id stance_summary")
+                                   for d in raw.get("minority_dissent", [])]
+    spec_summary = ""
+    if st.get("spec"):
+        _, spec, _ = panel.verify_locked_spec(ctx.root, pid, reader=lambda p: m.read_text(directory, p))
+        spec_summary = "\n".join(spec["recommended_plan"])[:1500]
+    return m.redact(dict(panel_id=pid, status=st["status"], current_round=st.get("current_round"),
+                         focus=st.get("focus"), snapshot_date=rec.get("snapshot_date"),
+                         analysts=analysts, rounds=timeline, arbitration=arb, spec_summary=spec_summary))
 
 
 def _inbox(srv, panels):
@@ -120,7 +195,7 @@ def _inbox(srv, panels):
                     unresolved_steering_ids=ids, sync_status=sync))
         except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
             continue
-    return groups
+    return dict(groups, all_panels=panels)
 
 
 def make_handler(srv_state: RelayServerState):
@@ -204,6 +279,16 @@ def make_handler(srv_state: RelayServerState):
                 return
 
             try:
+                if path == "/api/panel":
+                    try:
+                        detail = _panel_detail(srv_state, qs.get("id", ""))
+                    except PermissionError:
+                        self._send_json(403, {"error": "Panel access denied"})
+                    except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError):
+                        self._send_json(400, {"error": "Panel unavailable"})
+                    else:
+                        self._send_json(200, {"ok": True, "panel": detail})
+                    return
                 if path in ("/api/panels", "/api/inbox"):
                     panels = _panels(srv_state)
                     data = {"panels": panels} if path == "/api/panels" else _inbox(srv_state, panels)

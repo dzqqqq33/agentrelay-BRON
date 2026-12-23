@@ -126,3 +126,7 @@ reasoning = 88.0
 long_context = 87.0
 writing = 83.5
 multimodal = 79.0
+
+[aliases]
+"deepseek-r1" = "deepseek-reasoner"
+"kimi" = "kimi-k2-thinking"

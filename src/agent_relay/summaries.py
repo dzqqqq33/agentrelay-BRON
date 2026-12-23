@@ -18,6 +18,15 @@ def _clip(text, limit=300, budget=480):
 def _next_panel(st, missing):
     status = st["status"]
     pid = st["panel_id"]
+    if status == "collecting_round":
+        n = st["current_round"]
+        if not n:
+            return f"panel arbitrate {pid}"
+        submitted = st["rounds"].get(str(n), {})
+        todo = [a for a in st["profile"]["analysts"] if a["role_id"] not in submitted]
+        if any(a["provider"] not in ("host", "manual") for a in todo):
+            return f"panel run-round {pid} --round {n}"
+        return f"panel submit-round {pid} --round {n} --role {quote(todo[0]['role_id'])} --file FILE"
     if status == "collecting_r1":
         if not missing:
             return f"panel arbitrate {pid}"
@@ -69,6 +78,9 @@ def panel_summary(root, operation, result, state_root=None):
     missing = [a for a in prof.analysts if a.role_id not in submissions]
     lines = [f"panel_id: {pid}  status: {st['status']}  R1: {len(submissions)}/{len(prof.analysts)}",
              f"panel_dir: {directory}"]
+    for number, entries in st.get("rounds", {}).items():
+        for rid, row in entries.items():
+            lines.append(f"R{number} {rid}: {_clip(row['stance_summary'], budget=140)}")
     if operation == "init":
         weights = prof.normalized_weights()
         lines.append(f"Lead: {prof.lead_analyst.role_id}")
