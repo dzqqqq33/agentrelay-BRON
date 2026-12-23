@@ -46,6 +46,10 @@ def _stop_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         time.sleep(0.2)
+        # Reap an exited leader first. On macOS, signaling a group containing
+        # only its zombie can fail with EPERM instead of ESRCH. Still signal
+        # the group in case a descendant ignored SIGTERM.
+        proc.poll()
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
