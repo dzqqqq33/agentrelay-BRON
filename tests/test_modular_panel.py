@@ -1,4 +1,4 @@
-"""Comprehensive tests for modular roles, benchmark weights, panel arbitration, pipeline dual modes, and stream fixes."""
+"""Comprehensive tests for modular roles, panel arbitration, pipeline dual modes, and stream fixes."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from agent_relay import checkpoint, config, observe, panel, partner, pipeline, providers, roles, store, weights
+from agent_relay import checkpoint, config, observe, panel, partner, pipeline, providers, roles, store
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -451,11 +451,8 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
         self.assertEqual(d_lead["action"], "new_with_handoff")
         self.assertEqual(d_lead["inherit_handoff"]["from_session_id"], "sid-lead-main")
 
-    # ---------- 3. roles.py & weights.py: hot-swap, 6 categories, dynamic Lead reversal, unranked, update ----------
-
-    def test_roles_dot_overrides_and_weights_six_categories_lead_reversal_and_update(self):
+    def test_roles_dot_overrides(self):
         example_roles = REPO_ROOT / "configs" / "roles.example.toml"
-        example_bench = REPO_ROOT / "configs" / "benchmarks.example.toml"
 
         # Dot-attribute hot-swap including .authority and in_session_subagent fields
         prof = roles.load_profile(
@@ -478,102 +475,9 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
         self.assertFalse(prof.executor.delegate_fork_context)
         self.assertEqual(prof.executor.partner_slot, "analysis.lead")
         self.assertAlmostEqual(sum(prof.normalized_weights().values()), 1.0, places=6)
-        self.assertIn("in_session_subagent", roles.format_roles_table(prof))
+        self.assertIn("in_session_subagent", observe.format_roles_table(prof))
 
-        # Test all 6 categories + comma combination + bounds [0.15, 0.80] + sum == 1.0
-        analysts_two = [
-            roles.RoleSpec(role_id="a.codex", stage="analysis", provider="codex", model="gpt-5-codex"),
-            roles.RoleSpec(role_id="a.claude", stage="analysis", provider="claude", model="claude-sonnet-4-5"),
-        ]
-        for cat in (*weights.BENCHMARK_CATEGORIES, "writing,long_context"):
-            rec = weights.recommend_weights(analysts_two, focus=cat, benchmarks_path=example_bench)
-            ws = [item["weight"] for item in rec["analysts"]]
-            self.assertAlmostEqual(sum(ws), 1.0, places=4)
-            for w in ws:
-                self.assertGreaterEqual(w, 0.15 - 1e-4)
-                self.assertLessEqual(w, 0.80 + 1e-4)
-
-        # Dynamic Lead reversal: coding -> gpt-5-codex leads; writing -> claude-sonnet-4-5 leads
-        rec_coding = weights.recommend_weights(analysts_two, focus="coding", benchmarks_path=example_bench)
-        rec_writing = weights.recommend_weights(analysts_two, focus="writing", benchmarks_path=example_bench)
-        self.assertEqual(rec_coding["lead_role_id"], "a.codex")
-        self.assertEqual(rec_writing["lead_role_id"], "a.claude")
-
-        # Dynamic Lead reversal with Gemini: coding -> gpt-5-codex; long_context & multimodal -> gemini-2.5-pro
-        analysts_gem = [
-            roles.RoleSpec(role_id="a.codex", stage="analysis", provider="codex", model="gpt-5-codex"),
-            roles.RoleSpec(role_id="a.gemini", stage="analysis", provider="gemini", model="gemini-2.5-pro"),
-        ]
-        self.assertEqual(
-            weights.recommend_weights(analysts_gem, focus="coding", benchmarks_path=example_bench)["lead_role_id"],
-            "a.codex",
-        )
-        self.assertEqual(
-            weights.recommend_weights(analysts_gem, focus="long_context", benchmarks_path=example_bench)["lead_role_id"],
-            "a.gemini",
-        )
-        self.assertEqual(
-            weights.recommend_weights(analysts_gem, focus="multimodal", benchmarks_path=example_bench)["lead_role_id"],
-            "a.gemini",
-        )
-
-        # Unranked model honestly flagged and safely bounded
-        analysts_unranked = [
-            roles.RoleSpec(role_id="a.codex", stage="analysis", provider="codex", model="gpt-5-codex"),
-            roles.RoleSpec(role_id="a.custom", stage="analysis", provider="host", model="mystery-local-model"),
-        ]
-        rec_unr = weights.recommend_weights(analysts_unranked, focus="coding", benchmarks_path=example_bench)
-        self.assertEqual(rec_unr["unranked_roles"], ["a.custom"])
-        self.assertEqual(rec_unr["lead_role_id"], "a.codex")
-        custom_entry = next(x for x in rec_unr["analysts"] if x["role_id"] == "a.custom")
-        self.assertEqual(custom_entry["status"], "unranked")
-        self.assertGreaterEqual(custom_entry["weight"], 0.15)
-
-        # Returned overrides feed directly into WorkflowProfile.apply_overrides
-        base_prof = roles.load_profile(example_roles)
-        rec_prof = weights.recommend_weights(base_prof.analysts, focus="writing", benchmarks_path=example_bench)
-        updated_prof = base_prof.apply_overrides(rec_prof["overrides"])
-        self.assertEqual(updated_prof.lead_analyst.role_id, "analysis.challenger")  # claude-opus-4-5 leads on writing!
-
-        # CLI `relay roles show --focus writing --json` & `relay weights update`
-        rs_cli = self._run_cli("roles", "show", "--profile", str(example_roles), "--focus", "writing", "--json")
-        self.assertEqual(rs_cli.returncode, 0, rs_cli.stderr)
-        rs_json = json.loads(rs_cli.stdout)
-        self.assertEqual(rs_json["lead_analyst"], "analysis.challenger")
-        self.assertEqual(rs_json["weight_recommendation"]["focus"], "writing")
-
-        upd_json = self.base / "new_scores.json"
-        upd_json.write_text(
-            json.dumps({
-                "meta": {"snapshot_date": "2026-12-15"},
-                "models": {
-                    "nova-test-model": {
-                        "provider": "generic",
-                        "overall": 96.0,
-                        "coding": 97.0,
-                        "reasoning": 96.0,
-                        "long_context": 92.0,
-                        "writing": 91.0,
-                        "multimodal": 90.0,
-                    }
-                },
-            }),
-            encoding="utf-8",
-        )
-        out_toml = self.base / "updated_benchmarks.toml"
-        upd_cli = self._run_cli(
-            "weights", "update", "--from-json", str(upd_json), "--output", str(out_toml), "--base", str(example_bench)
-        )
-        self.assertEqual(upd_cli.returncode, 0, upd_cli.stderr)
-        upd_res = json.loads(upd_cli.stdout)
-        self.assertIn("nova-test-model", upd_res["added_models"])
-        loaded_new = weights.load_benchmarks(out_toml)
-        self.assertIn("nova-test-model", loaded_new["models"])
-        self.assertEqual(loaded_new["models"]["nova-test-model"]["coding"], 97.0)
-
-    # ---------- 4. panel.py: 2-party subjective, 3-party hard-evidence R2 challenge, escalation & spec lock ----------
-
-    def test_panel_tiered_arbitration_2party_and_3party_with_focus_and_r2(self):
+    def test_panel_tiered_arbitration_2party_and_3party_with_r2(self):
         example_roles = REPO_ROOT / "configs" / "roles.example.toml"
 
         # Part A: 2-party pure subjective disagreement -> weighted Lead wins immediately with dissent preserved
@@ -587,10 +491,8 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
             reviewer=roles.RoleSpec(role_id="rev.r", stage="review", provider="manual"),
         )
         p1 = panel.init_panel(
-            self.state_root, brief="Choose design", repo=self.repo, profile=two_prof, focus="coding", panel_id="p-subj"
+            self.state_root, brief="Choose design", repo=self.repo, profile=two_prof, panel_id="p-subj"
         )
-        self.assertEqual(p1["focus"], "coding")
-        self.assertEqual(p1["weight_recommendation"]["lead_role_id"], "a.lead")
 
         panel.submit_r1(
             self.state_root, "p-subj", role_id="a.lead",
@@ -620,10 +522,8 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
             repo=self.repo,
             owner_id="owner-p2",
             profile=example_roles,
-            focus="coding",
             panel_id="p-hard",
         )
-        self.assertEqual(p2["weight_recommendation"]["lead_role_id"], "analysis.lead")
         panel.submit_r1(
             self.state_root, "p-hard", role_id="analysis.lead",
             payload=_r1_payload(approach_id="plan_a", summary="Lead plan A", plan=["Set VALUE=42"]),
@@ -896,13 +796,7 @@ class ModularWeightsPanelPipelineTest(unittest.TestCase):
             else:
                 os.environ["CODEX_HOME"] = old_ch
 
-    def test_weights_categories_profile_preview_and_panel_approach_contract(self) -> None:
-        cat_cli = self._run_cli("weights", "categories", "--profile", str(REPO_ROOT / "configs" / "roles.example.toml"))
-        self.assertEqual(cat_cli.returncode, 0, cat_cli.stderr)
-        self.assertIn("MODEL SCORES & WEIGHTS", cat_cli.stdout)
-        self.assertIn("gpt-5-codex 90.0", cat_cli.stdout)
-        self.assertNotIn("unranked", cat_cli.stdout)
-
+    def test_panel_approach_contract(self) -> None:
         st_def = panel.init_panel(self.state_root, brief="Single task", repo=self.repo)
         self.assertEqual(st_def["approach_contract"]["default_approach_id"], "primary_plan")
         lead = roles.WorkflowProfile.from_dict(st_def["profile"]).lead_analyst

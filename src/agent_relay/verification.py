@@ -1,14 +1,7 @@
 """Run trusted local candidate checks with a bounded, redacted diagnostic log."""
 from . import config
-import os
-from pathlib import Path
-import re
-import selectors
-import shlex
-import signal
-import subprocess
-import time
-
+import os, re, selectors, shlex, signal, subprocess, time
+from .store import invalid
 VERIFY_LOG_LIMIT = 256 * 1024
 _SECRET_ENV = re.compile(r"^GIT_|TOKEN$|API_?KEY|SECRET|PASSWORD|PRIVATE_KEY|BEARER", re.I)
 _SECRET_VALUE = re.compile(
@@ -18,21 +11,15 @@ _SECRET_VALUE = re.compile(
     r"""(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)""", re.I,
 )
 
-
 def _mask_value(match):
-    raw = match.group("value")
-    if raw is not None:
-        value = raw.strip("\"'")
-        if re.fullmatch(r"\d+(?:\.\d+)?[kKmM]?", value):
-            return match[0]
-        if not re.match(r"(?:sk-|ghp_|github_pat_|AIza|AKIA|eyJ)", value, re.I):
-            if len(value) < 8 or (value.isalpha() and len(value) < 16 and value.islower()):
-                return match[0]
+    value = (match.group("value") or "").strip("\"'")
+    if re.fullmatch(r"\d+(?:\.\d+)?[kKmM]?", value):
+        return match[0]
+    short = len(value) < 8 or (value.isalpha() and len(value) < 16 and value.islower())
+    if match.group("value") is not None and short and not re.match(r"(?:sk-|ghp_|github_pat_|AIza|AKIA|eyJ)", value, re.I):
+        return match[0]
     return "[REDACTED_SECRET]"
-
-
 _HEADER = re.compile(r"\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[^\r\n]*", re.I)
-
 
 def redact(text):
     text = _HEADER.sub(r"\1: [REDACTED_SECRET]", text)
@@ -41,23 +28,17 @@ def redact(text):
             text = text.replace(value, "[REDACTED_SECRET]")
     return config.redact_secrets(_SECRET_VALUE.sub(_mask_value, text))
 
-
 def _stop_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         time.sleep(0.2)
-        # Reap an exited leader first. On macOS, signaling a group containing
-        # only its zombie can fail with EPERM instead of ESRCH. Still signal
-        # the group in case a descendant ignored SIGTERM.
-        proc.poll()
+        proc.poll()  # Reap the leader before killing surviving group members on macOS.
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     proc.wait()
 
-
 def _collect(proc, timeout, output):
-    # Drain even after the cap, so noisy checks neither block nor fill the disk.
     deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as poll:
         poll.register(proc.stdout, selectors.EVENT_READ)
@@ -70,17 +51,14 @@ def _collect(proc, timeout, output):
             output.extend(chunk[:VERIFY_LOG_LIMIT + 1 - len(output)])
     raise subprocess.TimeoutExpired(proc.args, timeout)
 
-
-def execute(cwd: Path, cmd: str, timeout_sec: float, log_path: Path, *, started=None) -> dict:
+def execute(cwd, cmd, timeout_sec, log_path, *, started=None):
     env = {k: v for k, v in config.sanitize_env_for_verify().items() if not _SECRET_ENV.search(k)}
     output = bytearray()
     try:
         argv = shlex.split(cmd)
-        if not argv or timeout_sec <= 0:
-            raise ValueError("Invalid verification configuration")
+        invalid(not argv or timeout_sec <= 0, "Invalid verification configuration")
         with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              start_new_session=True) as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as proc:
             try:
                 if started:
                     started(proc.pid)
@@ -99,5 +77,7 @@ def execute(cwd: Path, cmd: str, timeout_sec: float, log_path: Path, *, started=
     if max(len(output), len(data)) > VERIFY_LOG_LIMIT:
         marker = b"\n[... output truncated at 256 KiB ...]\n"
         data = data[:VERIFY_LOG_LIMIT - len(marker)].decode(errors="ignore").encode() + marker
+    if log_path is None:
+        return dict(outcome=outcome, exit_code=code, output=data.decode(errors='replace').strip()[-4096:])
     log_path.write_bytes(data)
     return dict(outcome=outcome, exit_code=code)

@@ -9,24 +9,23 @@ description: Use bron (agent-relay) for blind multi-model analysis and implement
 
 For an interactive request such as “使用 bron 与 codex 进行探讨” or “使用 bron 分析和落实”, follow these steps. A dispatched worker or reviewer stays on its assigned gate and never starts a new panel.
 
-1. Run `relay roles show` first. Read the source, roles, `default_focus` and `ask_focus`. Omit `--profile` to reuse the user's saved template at `~/.agent-relay/roles.toml`. Resolve example paths relative to the real Skill directory, two levels up.
+1. Run `relay roles show` first. Read the source, roles and weights. Omit `--profile` to reuse the user's saved template at `~/.agent-relay/roles.toml`. Resolve example paths relative to the real Skill directory, two levels up.
 2. Map `ds` / `deepseek` to `deepseek:deepseek-reasoner`, `kimi` to `kimi:kimi-k2-thinking` and `glm` to `glm:glm-4.7`. Map `med` / `medium` and `high` to the requested effort. For “用 medium 落实” use `--override execution.worker=::medium` to preserve the worker model.
-3. A named focus wins for this task. When `ask_focus=false` or the user says “直接默认” or “以后不询问权重”, use `default_focus` immediately. When true and a choice would help, ask at most once, offering the saved focus first. Pass the chosen value to `panel init --focus`. The CLI never prompts.
-4. In Codex App or Claude Code, **you are the host analyst**. Set `CURRENT_MODEL` from the actual session model ID on every invocation. If unavailable, request the ID before weighting. Never guess or use a session label. Use `analysis.lead=host:<current_model>:none` and pin its authority to `lead` after weighting. Give external analysts non-lead authority. Never launch a second copy of the interactive host for R1. When starting from the built-in profile with a named peer, use the two-analyst example below to avoid a duplicate `analysis.host`. Preserve an existing custom template's peer IDs and settings.
-5. Check scores for the actual models before saving or initializing. If the snapshot is stale or any model is `unranked` and browsing is available, first look up current public [Artificial Analysis](https://artificialanalysis.ai/) scores, even without an API key. Search by public model name only. Record the date, sources and observed scores in a temporary patch as shown in [benchmark refresh](../../docs/reference.md#benchmark-refresh). Run `relay weights update --from-json "$PATCH" --output ~/.agent-relay/benchmarks.toml`, then rerun `relay weights recommend` with the same model IDs and focus. Keep unavailable scores missing and disclose offline fallback.
-6. Save only on a request to remember preferences. For “和 ds 一起分析，用 medium 落实并存为默认，以后不询问权重”, run the following once from the checkout. For a preference-only change, use `relay roles save-default --no-ask-focus` on the current template. Use `--ask-focus` to restore questions. Omit both flags to preserve the current setting.
+3. Check analyst weights and lead authority in the profile. Apply requested changes with `--override`.
+4. In Codex App or Claude Code, **you are the host analyst**. Set `CURRENT_MODEL` from the actual session model ID on every invocation. If unavailable, request the ID before initialization. Never guess or use a session label. Use `analysis.lead=host:<current_model>:none` and pin its authority to `lead`. Give external analysts non-lead authority. Never launch a second copy of the interactive host for R1. When starting from the built-in profile with a named peer, use the two-analyst example below to avoid a duplicate `analysis.host`. Preserve an existing custom template's peer IDs and settings.
+5. Save only when asked to remember preferences. For example, to use DeepSeek and medium execution effort, run the following from the checkout.
 
 ```bash
 relay roles save-default --profile configs/codex-deepseek.example.toml \
   --override "analysis.lead=host:${CURRENT_MODEL:?set the actual host model}:none" --override analysis.lead.authority=lead \
   --override analysis.challenger=deepseek:deepseek-reasoner --override analysis.challenger.authority=challenger \
-  --override execution.worker=::medium --focus overall --no-ask-focus
+  --override execution.worker=::medium
 ```
 
-For the current task and later requests, check `relay providers check` and use the user's target repository. Never print keys. Confirm the brief is suitable for the external provider. Keep the host overrides on every weighted initialization because weighting can re-elect the lead. For a one-off request pass the profile and overrides directly to initialization without saving.
+For the current task and later requests, check `relay providers check` and use the user's target repository. Never print keys. Confirm the brief is suitable for the external provider. Keep the host model current on each initialization. For a one-off request pass the profile and overrides directly to initialization without saving.
 
 ```bash
-PANEL=$(relay panel init --json --repo "$REPO" --brief "$BRIEF" --focus "$FOCUS" \
+PANEL=$(relay panel init --json --repo "$REPO" --brief "$BRIEF" \
   --override "analysis.lead=host:${CURRENT_MODEL:?set the actual host model}:none" --override analysis.lead.authority=lead \
   --override analysis.challenger.authority=challenger | python3 -c 'import json,sys; print(json.load(sys.stdin)["panel_id"])')
 relay panel submit-r1 "$PANEL" --role analysis.lead --file "$HOST_R1"
@@ -55,7 +54,7 @@ Choose the collaboration mode before launching a worker:
 | Task Type | Default Mode | Action |
 | --- | --- | --- |
 | Collaborative analysis, joint debugging, build-and-review loops, automated verification | **`agent-relay` (direct default)** | Create a dedicated board with `relay init` (use `--partner <owner_id>` when maintaining a 1:1 long-lived partner, or `--partner-slot <slot>` for per-role slots). |
-| Multi-agent blind design + decoupled execution & independent review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Follow the saved focus preference above, run N≥2 blind R1 with tiered evidence-weighted arbitration, lock SHA-256 `spec.md`, then execute (`separate_session` or `in_session_subagent`) and run read-only CLI review. |
+| Multi-agent blind design + decoupled execution & independent review | **Modular Panel → Pipeline (`relay roles /  panel / pipeline`)** | Run N≥2 blind R1 with tiered evidence-weighted arbitration, lock SHA-256 `spec.md`, then execute (`separate_session` or `in_session_subagent`) and run read-only CLI review. |
 | Structured cross-model debate (logic, architecture, or experimental validity) | **R1 Double-Blind → `agent-relay`** | Follow [skills/cross-model-debate/SKILL.md](../cross-model-debate/SKILL.md): isolate Peer R1 via `relay partner resolve <owner_id> --mode debate`, then move substantive conflicts onto an `agent-relay` board seeded with `--worker-session <r1_peer_sid>`, and finish with `--backflow`. |
 | Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Run the provider CLI directly, **still sharing `relay partner resolve / record-launch / record-finish`** so concurrent runs never corrupt the primary partner session. |
 | Homogeneous same-platform parallel subtasks | **Host-native subagents** | Use the host's native subagents; inside an active relay run, use `relay helper` when cross-vendor or worktree-isolated depth-1 delegation is needed. |
@@ -201,23 +200,18 @@ printf '%s\n' 'LGTM on locked SHA; edge cases covered.' | \
 
 ---
 
-## 5. Modular Roles, Benchmark Weighting & Panel-to-Pipeline Execution
+## 5. Modular Roles and Panel-to-Pipeline Execution
 
-For complex tasks requiring N≥2 blind design analysts, dynamic benchmark weighting, and decoupled execution + read-only review, use `relay roles`, `relay weights`, `relay panel`, and `relay pipeline` (see [configs/roles.example.toml](../../configs/roles.example.toml) and [configs/benchmarks.example.toml](../../configs/benchmarks.example.toml)):
-
-1. **Capability focus preference (`relay weights`)**:
-   - Use the quick-start rules for `ask_focus`. Available categories include `overall` (default), `coding`, `reasoning`, `long_context`, `writing`, `multimodal`, or a comma combination such as `writing,long_context`.
-   - `relay weights recommend --profile roles.toml --focus <focus>` computes temperature Softmax weights bounded to `[0.15, 0.80]` (`sum == 1.0`), honestly labels any missing model `unranked` with a conservative fallback, dynamically assigns `authority="lead"` to the top scorer (and `co_analyst` to the rest), and prints ready-to-paste `--override` flags.
-   - Refresh benchmark scores anytime via `relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.toml`.
+1. Inspect analyst weights and lead authority with `relay roles show`.
 2. **Declarative role hot-swap (`relay roles show`)**:
    - Override any role field at runtime without editing TOML:
      `--override <role_id>=<provider>:<model>:<effort>:<weight>` or dot attributes (`.dispatch_mode`, `.delegate_model`, `.delegate_effort`, `.delegate_fork_context`, `.partner_slot`, `.authority`, `.sandbox`, `.timeout_sec`).
    - Pass `--worker-effort <low|medium|high|xhigh|max>` on `relay init` (automatically translated per provider: Codex `-c model_reasoning_effort=...`, Claude/DeepSeek/GLM/Kimi `--effort ...`, Gemini recorded `effort_ignored=true`, Generic `RELAY_EFFORT`).
 3. **Blind R1 + tiered evidence-weighted arbitration (`relay panel`)**:
-   - `relay panel init --brief ... --repo ... --profile roles.toml --focus <focus>` records the weight recommendation in `panel.json`.
+   - `relay panel init --brief ... --repo ... --profile roles.toml` records the profile in `panel.json`.
    - Collect blind stances (`relay panel submit-r1` for `host`/`manual`, `relay panel run-r1` for CLI analysts in isolated `--slot` forks).
    - `relay panel arbitrate <panel_id>`:
-     - **Pure subjective disagreement after required rounds** → highest-weight camp / dynamic Lead wins immediately (`weighted_lead_wins`), preserving minority dissent and risks as a watchlist.
+     - **Pure subjective disagreement after required rounds** → highest-weight camp / configured lead wins immediately (`weighted_lead_wins`), preserving minority dissent and risks as a watchlist.
      - **Minority provides verified hard evidence** (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` + concrete `ref`) → triggers 1 targeted Round-2 verification (`relay panel challenge-r2 <panel_id>`). Lead may `concede`, `partial_merge`, or `refute_with_evidence` (deadlocks escalate to `relay panel resolve-escalation`).
    - `relay panel lock-spec <panel_id>` writes immutable `spec.json` + `spec.md` with SHA-256 `spec_digest` and backflows summaries to analyst slots.
 4. **Dual execution modes & automated read-only CLI Reviewer (`relay pipeline`)**:

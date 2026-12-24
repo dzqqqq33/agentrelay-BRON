@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_relay import debate_control as controls, panel, roles, server, store
+from agent_relay import panel, roles, server, store
 
 
 HOST = "analysis.host"
@@ -27,8 +27,8 @@ def root(tmp_path):
 
 
 def change(root, action, **kwargs):
-    rev = controls.revision(panel.load_panel(root, "study"))
-    return controls.control(root, dict(id="study", action=action, revision=rev, **kwargs))
+    rev = panel.revision(panel.load_panel(root, "study"))
+    return panel.control(root, dict(id="study", action=action, revision=rev, **kwargs))
 
 
 def submit(root, role, n, **payload):
@@ -104,10 +104,10 @@ def test_moderation_reweight_decide_lock_fork(root):
 
 
 def test_stale_actions_invalid_targets_extension_and_stop(root):
-    stale = controls.revision(panel.load_panel(root, "study"))
+    stale = panel.revision(panel.load_panel(root, "study"))
     change(root, "extend", text="compare alternatives")
     with pytest.raises(store.ConflictError):
-        controls.control(root, dict(id="study", revision=stale, action="stop"))
+        panel.control(root, dict(id="study", revision=stale, action="stop"))
     with pytest.raises(ValueError):
         change(root, "ask", target="nobody", text="lost")
     change(root, "extend")

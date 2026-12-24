@@ -1,730 +1,320 @@
-"""Bounded-I/O read-only observability for agent-relay runs, helpers, verifications, and multi-CLI streams."""
+"""Single-read board projections and bounded, redacted CLI views."""
+from contextlib import suppress
+from copy import deepcopy
 from datetime import datetime, timezone
-import json
-import re
-from .verification import redact
+import json, re, subprocess, time
 from pathlib import Path
-import subprocess
-import time
+from shlex import quote
+from . import checkpoint, panel, panel_io, providers, roles, runtime, store
+from .verification import redact
 
-from . import checkpoint, providers, runtime
-from .store import active_attempts, latest_delivery_event, load, pending_steering, unresolved_steering
+_STREAM_CACHE = {}
+ACTIVE = ('active', 'accepted', 'stopped')
 
-_STREAM_CACHE: dict[str, dict] = {}
+def _safe(value):
+    return panel_io.redact(value, panel_fields=False)
 
+def _clip(text, limit=120):
+    return ' '.join(redact(str(text or '')).split())[:limit]
 
-def _safe_output(value):
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, list):
-        return [_safe_output(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _safe_output(item) for key, item in value.items()}
-    return value
+def _read_bounded(path, max_bytes=200000, tail=False):
+    with suppress(OSError):
+        with Path(path).open('rb') as f:
+            size = Path(path).stat().st_size
+            if tail:
+                f.seek(max(0, size - max_bytes))
+            text = f.read(max_bytes).decode(errors='replace')
+            if tail and size > max_bytes:
+                text = text.partition('\n')[2]
+            return dict(path=str(path), size=size, truncated=size > max_bytes, text=redact(text))
 
+def _stderr_tail(path, lines=10, max_bytes=16384):
+    return [s for s in (_read_bounded(path, max_bytes, True) or {}).get('text', '').splitlines() if s.strip()][-lines:]
 
-def _parse_iso(ts: str | None):
-    if not ts:
-        return None
+def _event(row, data):
+    typ = row.get('type', 'unknown')
+    item = providers._mapping(row.get('item'))
+    if typ in ('turn.completed', 'result'):
+        data['turns'] += 1
+        usage = providers._mapping(row.get('usage'))
+        for k in data['usage']:
+            value = usage.get(k) or (usage.get('cache_read_input_tokens') if k == 'cached_input_tokens' else 0)
+            if isinstance(value, int):
+                data['usage'][k] += value
+    if typ == 'assistant':
+        blocks = providers._mapping(row.get('message')).get('content') or []
+        item = next((b for b in blocks if isinstance(b, dict)), {})
+    name, args = item.get('name'), providers._mapping(item.get('input'))
+    key = item.get('type', typ)
+    text = item.get('text') or item.get('thinking') or name or row.get('message') or row.get('status') or typ
+    kind = dict(agent_message='msg', text='msg', reasoning='think', thinking='think', tool_use='tool',
+                system='thread', result='turn').get(key, str(key).split('.')[0])
+    if typ in ('turn.failed', 'error') or row.get('is_error'):
+        kind, text = 'error', row.get('result') or row.get('error') or text
+        data['errors'].append(_clip(text))
+    elif key == 'command_execution' or name == 'Bash':
+        kind, text = 'cmd', item.get('command') or args.get('command')
+        if typ in ('item.completed', 'assistant'):
+            data['commands'].append(_clip(text))
+    elif key == 'file_change' or name in ('Edit', 'Write', 'MultiEdit'):
+        paths = [c.get('path') for c in item.get('changes') or [] if isinstance(c, dict)]
+        paths.append(item.get('path') or args.get('file_path') or args.get('path'))
+        files = [p for p in paths if isinstance(p, str)]
+        data['touched_files'].extend(files)
+        kind, text = 'file', ', '.join(files[:5])
+    if typ != 'item.updated':
+        data['recent'].append(dict(idx=data['total_events'], type=typ, kind=kind, summary=_clip(text)))
+
+def parse_events(path, tail_n=10, *, use_cache=True, max_chunk_bytes=512 * 1024):
+    path, tail_n = Path(path), max(1, min(200, tail_n))
+    data = dict(exists=False, total_events=0, turns=0, usage=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0),
+                commands=[], touched_files=[], errors=[], recent=[], subagent_calls=[], mtime=None, bytes_read=0)
     try:
-        return datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-
-
-def _elapsed_sec(start_ts: str | None, end_ts: str | None = None) -> int | None:
-    start = _parse_iso(start_ts)
-    if not start:
-        return None
-    end = _parse_iso(end_ts) if end_ts else datetime.now(timezone.utc)
-    if not end:
-        return None
-    return max(0, int((end - start).total_seconds()))
-
-
-def _fmt_duration(sec: int | None) -> str:
-    if sec is None:
-        return "-"
-    if sec < 60:
-        return f"{sec}s"
-    m, s = divmod(sec, 60)
-    if m < 60:
-        return f"{m}m{s:02d}s"
-    h, m = divmod(m, 60)
-    return f"{h}h{m:02d}m"
-
-
-def _clip(text, limit: int = 100) -> str:
-    text = " ".join(redact(str(text or "")).split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def _read_bounded(path: Path, max_bytes: int = 200000) -> dict | None:
-    """Strictly bounded disk read: never reads more than max_bytes + 1 bytes."""
-    p = Path(path)
-    if not p.exists():
-        return None
-    try:
-        total_size = p.stat().st_size
-        with p.open("rb") as f:
-            raw = f.read(max_bytes + 1)
-        truncated = len(raw) > max_bytes or total_size > max_bytes
-        text = raw[:max_bytes].decode("utf-8", errors="replace")
-        return dict(path=str(p), size=total_size, truncated=truncated, text=redact(text))
+        st = path.stat()
+        stamp = st.st_ino, st.st_size, st.st_mtime_ns
+        old, offset, saved = _STREAM_CACHE.get(path, (None, 0, None))
+        if use_cache and old and old[0] == stamp[0] and (old == stamp or st.st_size > old[1]):
+            data = deepcopy(saved)
+        else:
+            offset = 0
+        start = max(offset, st.st_size - max_chunk_bytes)
+        with path.open('rb') as f:
+            f.seek(start)
+            chunk = f.read(max_chunk_bytes) if not use_cache or old != stamp else b''
     except OSError:
-        return None
-
-
-def _stderr_tail(path: Path, lines: int = 10, max_bytes: int = 16384) -> list[str]:
-    """Read only the last max_bytes of stderr.log to guarantee bounded I/O."""
-    p = Path(path)
-    if not p.exists():
-        return []
-    try:
-        size = p.stat().st_size
-        with p.open("rb") as f:
-            if size > max_bytes:
-                f.seek(size - max_bytes)
-            raw = f.read(max_bytes).decode("utf-8", errors="replace")
-        if size > max_bytes:
-            raw = raw.partition("\n")[2]
-        return [l for l in redact(raw).splitlines() if l.strip()][-lines:]
-    except OSError:
-        return []
-
-
-def _summarize_event(obj: dict) -> tuple[str, str]:
-    etype = obj.get("type", "unknown")
-    # Codex JSONL events
-    if etype == "thread.started":
-        return "thread", f"started thread {obj.get('thread_id', '?')}"
-    if etype == "turn.started":
-        return "turn", "turn started"
-    if etype == "turn.completed":
-        u = obj.get("usage") or {}
-        parts = []
-        if u.get("input_tokens") is not None:
-            parts.append(f"in={u['input_tokens']}")
-        if u.get("cached_input_tokens"):
-            parts.append(f"cached={u['cached_input_tokens']}")
-        if u.get("output_tokens") is not None:
-            parts.append(f"out={u['output_tokens']}")
-        return "turn", "turn completed" + (f" ({', '.join(parts)})" if parts else "")
-    if etype in ("turn.failed", "error"):
-        msg = obj.get("message") or (obj.get("error") or {}).get("message") or json.dumps(obj, ensure_ascii=False)
-        return "error", _clip(msg, 120)
-    # Claude Code / DeepSeek / GLM / Kimi stream-json events
-    if etype == "system" and obj.get("subtype") == "init":
-        return "thread", f"init {obj.get('model', '?')} ({str(obj.get('session_id', '?'))[:8]})"
-    if etype == "assistant" and isinstance(obj.get("message"), dict):
-        content = obj["message"].get("content") or []
-        for blk in content:
-            if not isinstance(blk, dict):
-                continue
-            btype = blk.get("type")
-            if btype == "tool_use":
-                tname = blk.get("name", "tool")
-                inp = blk.get("input") or {}
-                if tname == "Bash":
-                    return "cmd", _clip(inp.get("command", ""), 95)
-                if tname in ("Edit", "Write", "MultiEdit"):
-                    return "file", _clip(inp.get("file_path") or inp.get("path") or tname, 95)
-                return "tool", f"{tname}: {_clip(json.dumps(inp, ensure_ascii=False), 80)}"
-            if btype == "text" and blk.get("text"):
-                return "msg", _clip(blk["text"], 110)
-            if btype == "thinking" and blk.get("thinking"):
-                return "think", _clip(blk["thinking"], 90)
-        return "msg", "(assistant update)"
-    if etype == "result":
-        u = obj.get("usage") or {}
-        if obj.get("is_error"):
-            return "error", _clip(obj.get("result") or "provider error", 120)
-        return "turn", f"completed (in={u.get('input_tokens', 0)}, out={u.get('output_tokens', 0)})"
-    # Codex item events
-    item = obj.get("item")
-    if isinstance(item, dict):
-        itype = item.get("type", "item")
-        status = item.get("status")
-        if itype == "command_execution":
-            cmd = _clip(item.get("command", ""), 90)
-            rc = item.get("exit_code")
-            suffix = f" [exit={rc}]" if rc is not None else (f" [{status}]" if status else "")
-            return "cmd", f"{cmd}{suffix}"
-        if itype == "file_change":
-            changes = item.get("changes") or []
-            paths = [c.get("path", "") for c in changes if isinstance(c, dict) and c.get("path")]
-            if not paths and item.get("path"):
-                paths = [item["path"]]
-            return "file", ", ".join(paths[:5]) + (f" (+{len(paths) - 5})" if len(paths) > 5 else "")
-        if itype == "mcp_tool_call":
-            tool = item.get("tool") or item.get("name") or "mcp"
-            return "mcp", f"{tool} [{status or etype}]"
-        if itype == "agent_message":
-            return "msg", _clip(item.get("text", ""), 110)
-        if itype == "reasoning":
-            return "think", _clip(item.get("text", ""), 90)
-        return itype, _clip(item.get("text") or item.get("name") or etype, 90)
-    return etype, _clip(obj.get("message") or obj.get("status") or "", 90)
-
-
-def parse_events(path: Path, tail_n: int = 10, *, use_cache: bool = True, max_chunk_bytes: int = 512 * 1024) -> dict:
-    """Incrementally parse multi-provider JSONL streams using byte-offset caching."""
-    p = Path(path)
-    key = str(p)
-    empty = dict(
-        exists=False, total_events=0, turns=0,
-        usage=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0),
-        commands=[], touched_files=[], errors=[], recent=[], subagent_calls=[], mtime=None, bytes_read=0,
-    )
-    if not p.exists():
-        _STREAM_CACHE.pop(key, None)
-        return empty
-    try:
-        st = p.stat()
-    except OSError:
-        return empty
-
-    cached = _STREAM_CACHE.get(key) if use_cache else None
-    if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns and cached["inode"] == st.st_ino:
-        res = dict(cached["result"])
-        res["recent"] = cached["recent"][-tail_n:]
-        res["commands"] = cached["commands"][-tail_n:]
-        res["bytes_read"] = 0
-        return res
-
-    if cached and cached["inode"] == st.st_ino and st.st_size >= cached["offset"]:
-        offset = cached["offset"]
-        line_no = cached["line_no"]
-        state_res = dict(cached["result"])
-        state_res["usage"] = dict(cached["result"]["usage"])
-        recent = list(cached["recent"])
-        commands = list(cached["commands"])
-        seen_files = list(cached["result"]["touched_files"])
-        seen_set = set(seen_files)
-        errors = list(cached["result"]["errors"])
-    else:
-        offset = 0
-        line_no = 0
-        state_res = dict(empty, exists=True)
-        state_res["usage"] = dict(empty["usage"])
-        recent, commands, seen_files, seen_set, errors = [], [], [], set(), []
-
-    bytes_read = 0
-    try:
-        with p.open("rb") as f:
-            if st.st_size - offset > max_chunk_bytes:
-                # Jump near tail if log grew massively between polls
-                offset = max(0, st.st_size - max_chunk_bytes)
-                f.seek(offset)
-                f.readline(max_chunk_bytes)  # align within a bounded suffix
-                offset = f.tell()
-            else:
-                f.seek(offset)
-            chunk = f.read(max_chunk_bytes)
-            bytes_read = len(chunk)
-    except OSError:
-        return empty
-
-    # Keep incomplete trailing line for next poll
-    last_nl = chunk.rfind(b"\n")
-    if last_nl == -1:
-        # Try parsing single complete line if file is finished
-        complete = chunk
-        new_offset = offset
-        try:
-            json.loads(complete.decode("utf-8", errors="replace"))
-            new_offset = offset + len(chunk)
-        except ValueError:
-            complete = b""
-    else:
-        complete = chunk[: last_nl + 1]
-        new_offset = offset + len(complete)
-
-    for raw_line in complete.splitlines():
-        line_no += 1
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        state_res["total_events"] += 1
-        etype = obj.get("type", "")
-        if etype in ("turn.completed", "result"):
-            state_res["turns"] += 1
-            u = obj.get("usage") or {}
-            if isinstance(u.get("input_tokens"), int):
-                state_res["usage"]["input_tokens"] += u["input_tokens"]
-            cached_t = u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0
-            if isinstance(cached_t, int):
-                state_res["usage"]["cached_input_tokens"] += cached_t
-            if isinstance(u.get("output_tokens"), int):
-                state_res["usage"]["output_tokens"] += u["output_tokens"]
-
-        kind, summary = _summarize_event(obj)
-        if kind == "error":
-            errors.append(summary)
-        elif kind == "cmd" and etype in ("item.completed", "assistant"):
-            commands.append(summary)
-        elif kind == "file":
-            item = obj.get("item") or {}
-            for c in item.get("changes") or []:
-                fp = c.get("path") if isinstance(c, dict) else None
-                if fp and fp not in seen_set:
-                    seen_set.add(fp)
-                    seen_files.append(fp)
-            if item.get("path") and item["path"] not in seen_set:
-                seen_set.add(item["path"])
-                seen_files.append(item["path"])
-            if etype == "assistant" and summary and summary not in seen_set:
-                seen_set.add(summary)
-                seen_files.append(summary)
-        if etype != "item.updated":
-            recent.append(dict(idx=line_no, type=etype, kind=kind, summary=summary))
-
-    recent = recent[-200:]
-    commands = commands[-100:]
-    errors = errors[-10:]
-    subagent_calls = providers.inspect_subagent_delegations(
-        p, lines=complete.decode(errors="replace").splitlines(), previous=state_res.get("subagent_calls", ()))
-    state_res.update(
-        exists=True,
-        mtime=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
-        touched_files=seen_files,
-        errors=errors,
-        commands=commands[-tail_n:],
-        recent=recent[-tail_n:],
-        subagent_calls=subagent_calls,
-        bytes_read=bytes_read,
-    )
+        return data
+    lines = chunk.splitlines(True)[int(start > offset):]
+    offset = start + len(chunk) if chunk else offset
+    if lines and not lines[-1].endswith(b'\n') and not list(providers._objects(path, lines[-1:])):
+        offset -= len(lines.pop())
+    lines = [line.decode(errors='replace') for line in lines]
+    for row in providers._objects(path, lines):
+        data['total_events'] += 1
+        _event(row, data)
+    data.update(exists=True, bytes_read=len(chunk), errors=data['errors'][-10:], recent=data['recent'][-200:],
+                commands=data['commands'][-100:], touched_files=list(dict.fromkeys(data['touched_files']))[-2000:],
+                mtime=datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec='seconds'))
+    data['subagent_calls'] = providers.inspect_subagent_delegations(path, lines=lines, previous=data['subagent_calls'])
     if use_cache:
-        _STREAM_CACHE[key] = dict(
-            inode=st.st_ino,
-            size=st.st_size,
-            mtime_ns=st.st_mtime_ns,
-            offset=new_offset,
-            line_no=line_no,
-            result=dict(state_res),
-            recent=recent,
-            commands=commands,
-        )
-    return _safe_output(state_res)
+        if len(_STREAM_CACHE) >= 128 and path not in _STREAM_CACHE:
+            _STREAM_CACHE.pop(next(iter(_STREAM_CACHE), None), None)
+        _STREAM_CACHE[path] = stamp, offset, data
+    return _safe(dict(data, recent=data['recent'][-tail_n:], commands=data['commands'][-tail_n:]))
 
+def _fields(obj, names):
+    return {k: obj.get(k) for k in names.split()}
 
-def worktree_changed_files(ws: dict | None) -> list[str]:
-    if not ws or ws.get("mode") != "git":
-        return []
-    wt = Path(ws.get("worktree_path", ""))
-    if not wt.exists():
-        return []
-    try:
-        return checkpoint.changed_files(ws)
-    except (ValueError, OSError, subprocess.SubprocessError):
-        return []
-
-
-def _summarize_helpers(state: dict) -> list[dict]:
-    out = []
-    for name, h in state.get("helpers", {}).items():
-        live = runtime.process_liveness(h) if h.get("status") == "running" else dict(status="exited", alive=False)
-        out.append(
-            dict(
-                helper_id=h["helper_id"],
-                name=name,
-                provider=h.get("provider"),
-                model=h.get("model"),
-                workspace_mode=h.get("workspace_mode"),
-                status=h.get("status"),
-                live=live,
-                elapsed_sec=_elapsed_sec(h.get("started_at"), h.get("finished_at")),
-                files=h.get("files", []),
-                landed=h.get("landed", False),
-                exit_code=h.get("exit_code"),
-                error=h.get("error"),
-                brief=h.get("brief_preview"),
-                report_path=h.get("report_path"),
-                patch_path=h.get("patch_path"),
-            )
-        )
+def _process(a, names, end=None):
+    end = end or a.get('finished_at')
+    live = runtime.process_liveness(a) if 'gate_seq' in names or a.get('status') == 'running' else dict(status='exited', alive=False)
+    out = dict(_fields(a, 'provider status ' + names), live=live, elapsed_sec=None)
+    with suppress(ValueError, TypeError):
+        delta = datetime.fromisoformat(end or store.timestamp()) - datetime.fromisoformat(a.get('started_at'))
+        out['elapsed_sec'] = max(0, int(delta.total_seconds()))
     return out
 
+def _summarize_helpers(state):
+    keys = 'helper_id model workspace_mode exit_code error report_path patch_path'
+    return [dict(_process(h, keys), name=n, files=h.get('files', []), landed=h.get('landed', False),
+                 brief=h.get('brief_preview')) for n, h in state.get('helpers', {}).items()]
 
-def run_summary_light(run_dir: Path, *, compute_files: bool = False) -> dict:
-    """Fast O(state.json) summary for `ls` — avoids reading events.jsonl or patches."""
-    run_dir = Path(run_dir).resolve()
-    state = load(run_dir)
-    events = state.get("events", [])
-    latest_event = events[-1] if events else {}
-    brief_line = _clip(events[0]["body"].splitlines()[0] if events else "", 80)
-    attempts = state.get("attempts", [])
-    latest_attempt = attempts[-1] if attempts else None
-    att_light = None
-    if latest_attempt:
-        live = (
-            runtime.process_liveness(latest_attempt)
-            if latest_attempt.get("status") == "running"
-            else dict(status="exited", alive=False)
-        )
-        att_light = dict(
-            attempt_id=latest_attempt["attempt_id"],
-            status=latest_attempt["status"],
-            provider=latest_attempt.get("provider"),
-            elapsed_sec=_elapsed_sec(latest_attempt.get("started_at"), latest_attempt.get("finished_at")),
-            live=live,
-        )
-    ws = state.get("workspace")
-    ws_light = None
+def run_detail(run_dir, tail_n=30, max_diff_bytes=200000):
+    return run_status(run_dir, tail_n, diff_limit=max_diff_bytes)
+
+def run_status(run_dir, tail_n=10, *, light=False, compute_files=True, diff_limit=None):
+    run, tail_n = Path(run_dir).resolve(), max(1, min(tail_n, 200))
+    s = store.load(run)
+    events, attempts, checks = s['events'], s.get('attempts', []), s.get('verifications', [])
+    last, worker = events[-1], (s.get('participants') or {}).get('worker') or {}
+    ws, helpers = s.get('workspace') or {}, s.get('helpers', {})
+    unresolved = [i['id'] for i in store.unresolved_steering(s)]
+    out = dict(_fields(s, 'id next worker reviewer used limit partner'), run=str(run), revision=last['seq'],
+               **_fields(worker, 'session_origin fork_from_session forked_from_session'),
+               session_id=worker.get('session_id') or s.get('session_id'), brief=_clip(events[0]['body'].split('\n')[0], 80),
+               last_kind=last['kind'], last_actor=last['actor'], last_time=last['time'], workspace=None,
+               latest_attempt=None, pending_steering_count=len(store.pending_steering(s)),
+               unresolved_steering_count=len(unresolved))
     if ws:
-        active_ws = ws.get("lifecycle") in ("active", "accepted", "stopped")
-        changed = worktree_changed_files(ws) if (compute_files and active_ws) else []
-        ws_light = dict(
-            mode=ws.get("mode"),
-            lifecycle=ws.get("lifecycle"),
-            repo=ws.get("repo"),
-            accepted_sha=ws.get("accepted_sha"),
-            sync_status=ws.get("sync_status"), last_sync_error=ws.get("last_sync_error"),
-            changed_files=changed,
-        )
-    verifs = state.get("verifications", [])
-    pending_verify = sum(1 for v in verifs if v.get("status") == "pending_approval")
-    wpart = (state.get("participants") or {}).get("worker") or {}
-    return _safe_output(dict(
-        id=state["id"],
-        run=str(run_dir),
-        worker=state.get("worker"),
-        reviewer=state.get("reviewer"),
-        next=state["next"],
-        revision=latest_event.get("seq", 0),
-        last_kind=latest_event.get("kind"),
-        last_actor=latest_event.get("actor"),
-        last_time=latest_event.get("time"),
-        used=state.get("used", 0),
-        limit=state.get("limit", 0),
-        brief=brief_line,
-        session_id=wpart.get("session_id") or state.get("session_id"),
-        session_origin=wpart.get("session_origin"),
-        fork_from_session=wpart.get("fork_from_session"),
-        forked_from_session=wpart.get("forked_from_session"),
-        partner=state.get("partner"),
-        latest_attempt=att_light,
-        workspace=ws_light,
-        helper_count=len(state.get("helpers", {})),
-        running_helpers=sum(1 for h in state.get("helpers", {}).values() if h.get("status") == "running"),
-        pending_steering_count=len(pending_steering(state)),
-        unresolved_steering_count=len(unresolved_steering(state)),
-        pending_verify_count=pending_verify,
-    ))
+        keys = 'mode lifecycle repo accepted_sha sync_status last_sync_error'
+        if not light:
+            keys += ' worktree_path base_commit current landed_commit local_fs_verified'
+        out['workspace'] = dict(_fields(ws, keys), changed_files=[])
+        if compute_files and ws.get('mode') == 'git' and ws.get('lifecycle') in ACTIVE:
+            with suppress(ValueError, OSError, subprocess.SubprocessError):
+                out['workspace']['changed_files'] = checkpoint.changed_files(ws)
+    if light:
+        return _safe(dict(out, latest_attempt=_process(attempts[-1], 'attempt_id') if attempts else None,
+                          helper_count=len(helpers), running_helpers=sum(h.get('status') == 'running' for h in helpers.values()),
+                          pending_verify_count=sum(v.get('status') == 'pending_approval' for v in checks)))
+    active, cps = store.active_attempts(s), s.get('checkpoints', [])
+    sha = ws.get('accepted_sha') or (store.latest_delivery_event(s) or {}).get('checkpoint_sha')
+    cp = next((c for c in reversed(cps) if not sha or c.get('commit') == sha), None)
+    out.update(_fields(s, 'issue agy_reviewer'), participants=s.get('participants', {}), automatic=bool(s.get('config')),
+               attempt_count=len(attempts), attempt_id=active[-1]['attempt_id'] if active else None, sync_status=ws.get('sync_status'),
+               checkpoint_count=len(cps), latest_checkpoint=cp, locked_sha=sha, steering=s.get('steering', []),
+               unresolved_steering_ids=unresolved, verify_config=s.get('verify_config', dict(policy='off')), verifications=checks,
+               helper_policy=s.get('helper_policy', dict(mode='off')), helpers=_summarize_helpers(s), stream=None, stderr_tail=[],
+               board_events=[dict(_fields(e, 'seq actor kind time checkpoint_sha'), preview=_clip(e['body'], 90))
+                             for e in events[-tail_n:]])
+    if attempts:
+        a = attempts[-1]
+        d = Path(a.get('attempt_dir') or run / 'attempts' / a['attempt_id'])
+        receipt = {} if a.get('finished_at') else _read_bounded(d / 'receipt.json', 65536) or {}
+        end = a.get('finished_at') or providers._mapping(receipt.get('text')).get('finished_at')
+        keys = 'attempt_id gate_seq model sandbox session_mode pid scope_unit started_at exit_code'
+        out.update(latest_attempt=dict(_process(a, keys, end), finished_at=end, cancelled=a.get('cancelled', False)),
+                   stream=parse_events(d / 'events.jsonl', tail_n), stderr_tail=_stderr_tail(d / 'stderr.log'))
+    if diff_limit is not None:
+        out.update(full_events=events, runtime_log=s.get('runtime_log', [])[-30:], checkpoints=cps, diff=None)
+        for v in checks:
+            if v.get('log_path'):
+                v['log_preview'] = _read_bounded(v['log_path'], 16000)
+        if cp:
+            d = Path(cp['review'])
+            out['diff'] = dict(_fields(cp, 'rev commit'), review_md=_read_bounded(d / 'REVIEW.md', 60000),
+                               changes_patch=_read_bounded(d / 'changes.patch', diff_limit),
+                               incremental_patch=_read_bounded(d / 'incremental.patch', diff_limit))
+    return _safe(out)
 
+def list_runs(root, include_all=False):
+    items, files = [], {}
+    for path in Path(root).glob('*/state.json'):
+        with suppress(ValueError, KeyError, OSError):
+            row = run_status(path.parent, light=True)
+            ws = row['workspace'] or {}
+            if include_all or row['next'] != 'closed' or ws.get('lifecycle') in ACTIVE or ws.get('sync_status') == 'failed':
+                items.append(row)
+    items.sort(key=lambda r: r['last_time'] or '', reverse=True)
+    for row in items:
+        ws = row['workspace'] or {}
+        for f in ws.get('changed_files', []):
+            files.setdefault((ws['repo'], f), []).append(row['id'][:8])
+    overlaps = [dict(repo=r, path=p, runs=ids) for (r, p), ids in sorted(files.items()) if len(ids) > 1]
+    return dict(runs=items, overlaps=overlaps)
 
-def run_status(run_dir: Path, tail_n: int = 10) -> dict:
-    run_dir = Path(run_dir).resolve()
-    state = load(run_dir)
-    events = state.get("events", [])
-    latest_event = events[-1] if events else {}
-    brief_line = _clip(events[0]["body"].splitlines()[0] if events else "", 80)
-    attempts = state.get("attempts", [])
-    latest_attempt = attempts[-1] if attempts else None
-    active = active_attempts(state)
-    attempt_info = None
-    stream_info = None
-    stderr_tail = []
-    if latest_attempt:
-        live = runtime.process_liveness(latest_attempt)
-        d = Path(latest_attempt["attempt_dir"])
-        finished_at = latest_attempt.get("finished_at")
-        receipt_path = d / "receipt.json"
-        if not finished_at and receipt_path.exists():
-            try:
-                finished_at = json.loads((_read_bounded(receipt_path, 65536) or {}).get("text", "")).get("finished_at")
-            except (ValueError, OSError):
-                pass
-        attempt_info = dict(
-            attempt_id=latest_attempt["attempt_id"],
-            gate_seq=latest_attempt["gate_seq"],
-            provider=latest_attempt.get("provider"),
-            model=latest_attempt.get("model"),
-            sandbox=latest_attempt.get("sandbox"),
-            session_mode=latest_attempt.get("session_mode"),
-            status=latest_attempt["status"],
-            pid=latest_attempt.get("pid"),
-            scope_unit=latest_attempt.get("scope_unit"),
-            started_at=latest_attempt.get("started_at"),
-            finished_at=finished_at,
-            elapsed_sec=_elapsed_sec(latest_attempt.get("started_at"), finished_at),
-            live=live,
-            exit_code=latest_attempt.get("exit_code"),
-            cancelled=latest_attempt.get("cancelled", False),
-        )
-        stream_info = parse_events(d / "events.jsonl", tail_n=tail_n)
-        stderr_tail = _stderr_tail(d / "stderr.log", lines=10)
-    ws = state.get("workspace")
-    ws_info = None
-    if ws:
-        changed = worktree_changed_files(ws) if ws.get("lifecycle") in ("active", "accepted", "stopped") else []
-        ws_info = dict(
-            mode=ws.get("mode"),
-            lifecycle=ws.get("lifecycle"),
-            repo=ws.get("repo"),
-            worktree_path=ws.get("worktree_path"),
-            base_commit=ws.get("base_commit"),
-            current=ws.get("current"),
-            accepted_sha=ws.get("accepted_sha"),
-            landed_commit=ws.get("landed_commit"),
-            sync_status=ws.get("sync_status"), last_sync_error=ws.get("last_sync_error"),
-            local_fs_verified=ws.get("local_fs_verified"),
-            changed_files=changed,
-        )
-    checkpoints = state.get("checkpoints", [])
-    latest_del = latest_delivery_event(state)
-    locked_sha = (ws or {}).get("accepted_sha") or (latest_del or {}).get("checkpoint_sha")
-    active_cp = (
-        next((c for c in reversed(checkpoints) if c.get("commit") == locked_sha), None)
-        if locked_sha
-        else (checkpoints[-1] if checkpoints else None)
-    )
-    wpart = (state.get("participants") or {}).get("worker") or {}
-    return _safe_output(dict(
-        id=state["id"],
-        run=str(run_dir),
-        worker=state.get("worker"),
-        reviewer=state.get("reviewer"),
-        participants=state.get("participants", {}),
-        agy_reviewer=state.get("agy_reviewer"),
-        next=state["next"],
-        revision=latest_event.get("seq", 0),
-        last_kind=latest_event.get("kind"),
-        last_actor=latest_event.get("actor"),
-        last_time=latest_event.get("time"),
-        used=state.get("used", 0),
-        limit=state.get("limit", 0),
-        issue=state.get("issue"),
-        brief=brief_line,
-        automatic=bool(state.get("config")),
-        session_id=wpart.get("session_id") or state.get("session_id"),
-        session_origin=wpart.get("session_origin"),
-        fork_from_session=wpart.get("fork_from_session"),
-        forked_from_session=wpart.get("forked_from_session"),
-        partner=state.get("partner"),
-        attempt_count=len(attempts),
-        latest_attempt=attempt_info,
-        attempt_id=active[-1]["attempt_id"] if active else None,
-        sync_status=(ws or {}).get("sync_status"),
-        stream=stream_info,
-        stderr_tail=stderr_tail,
-        workspace=ws_info,
-        checkpoint_count=len(checkpoints),
-        latest_checkpoint=active_cp,
-        locked_sha=locked_sha,
-        steering=state.get("steering", []),
-        unresolved_steering_ids=[item["id"] for item in unresolved_steering(state)],
-        pending_steering_count=len(pending_steering(state)),
-        unresolved_steering_count=len(unresolved_steering(state)),
-        verify_config=state.get("verify_config", {"policy": "off"}),
-        verifications=state.get("verifications", []),
-        helper_policy=state.get("helper_policy", {"mode": "off"}),
-        helpers=_summarize_helpers(state),
-        board_events=[
-            dict(seq=e["seq"], actor=e["actor"], kind=e["kind"], time=e["time"],
-                 checkpoint_sha=e.get("checkpoint_sha"), preview=_clip(e["body"], 90))
-            for e in events[-tail_n:]
-        ],
-    ))
+def format_list(data):
+    lines = ['{id:.8} {next:10} #{revision} {worker} {running_helpers}/{helper_count} {brief}'.format(**r)
+             for r in data['runs']]
+    return '\n'.join(lines + ['OVERLAP {path} {runs} {repo}'.format(**o) for o in data['overlaps']]) or 'No matching relay runs.'
 
+def format_status(info):
+    lines = ['Run: {id} ({run})  next={next} #{revision} {last_kind}  {worker}/{reviewer}\n{brief}'.format(**info)]
+    lines.extend(store.session_labels(info))
+    keys = 'partner issue unresolved_steering_ids workspace latest_attempt helpers verifications'.split()
+    lines.extend(f"{k}: {_clip(info[k], 300)}" for k in keys if info.get(k))
+    stream = info.get('stream') or {}
+    calls = stream.get('subagent_calls', [])
+    if calls:
+        parts = [f"{c.get('model')}/{c.get('reasoning_effort')}[{c.get('status')}]" for c in calls[:5]]
+        lines.append(f"Subagents: {len(calls)} call(s) ({', '.join(parts)})")
+    lines.extend('[{idx}] {kind} {summary}'.format(**e) for e in stream.get('recent', []))
+    noise = r"^(WARNING: This thread is configured|- To (review requests|change the thread|disable approval prompts))"
+    return '\n'.join(lines + [l for l in info.get('stderr_tail', []) if not re.match(noise, l.strip(), re.I)])
 
-def run_detail(run_dir: Path, tail_n: int = 30, max_diff_bytes: int = 200000) -> dict:
-    info = run_status(run_dir, tail_n=tail_n)
-    state = load(Path(run_dir).resolve())
-    info["full_events"] = state.get("events", [])
-    info["runtime_log"] = state.get("runtime_log", [])[-30:]
-    info["checkpoints"] = state.get("checkpoints", [])
-    # Attach bounded verification logs
-    for v in info["verifications"]:
-        if v.get("log_path"):
-            v["log_preview"] = _read_bounded(Path(v["log_path"]), max_bytes=16000)
-    # Attach bounded diff strictly for locked delivery/accepted checkpoint
-    diff_info = None
-    cp = info["latest_checkpoint"]
-    if cp:
-        rev_dir = Path(cp["review"])
-        diff_info = dict(
-            rev=cp["rev"],
-            commit=cp.get("commit"),
-            review_md=_read_bounded(rev_dir / "REVIEW.md", max_bytes=60000),
-            changes_patch=_read_bounded(rev_dir / "changes.patch", max_bytes=max_diff_bytes),
-            incremental_patch=_read_bounded(rev_dir / "incremental.patch", max_bytes=max_diff_bytes),
-        )
-    info["diff"] = diff_info
-    return _safe_output(info)
-
-
-def find_overlaps(items: list[dict]) -> list[dict]:
-    by_repo_file: dict[tuple[str, str], list[str]] = {}
-    for item in items:
-        ws = item.get("workspace")
-        if not ws or ws.get("mode") != "git":
-            continue
-        if ws.get("lifecycle") not in ("active", "accepted", "stopped"):
-            continue
-        repo = ws.get("repo") or ""
-        for f in ws.get("changed_files") or []:
-            by_repo_file.setdefault((repo, f), []).append(item["id"][:8])
-    return [
-        dict(repo=repo, path=path, runs=runs)
-        for (repo, path), runs in sorted(by_repo_file.items())
-        if len(runs) >= 2
-    ]
-
-
-def list_runs(root: Path, include_all: bool = False) -> dict:
-    root = Path(root)
-    items = []
-    if root.exists():
-        for state_file in root.glob("*/state.json"):
-            try:
-                info = run_summary_light(state_file.parent, compute_files=True)
-            except (ValueError, KeyError, OSError):
-                continue
-            ws = info.get("workspace") or {}
-            active_like = info["next"] != "closed" or ws.get("lifecycle") in ("active", "accepted", "stopped")
-            if include_all or active_like or ws.get("sync_status") == "failed":
-                items.append(info)
-    items.sort(key=lambda x: x.get("last_time") or "", reverse=True)
-    return dict(runs=items, overlaps=find_overlaps(items))
-
-
-def format_list(data: dict) -> str:
-    runs = data["runs"]
-    if not runs:
-        return "No matching relay runs."
-    lines = [
-        f"{'RUN':<10} {'NEXT':<10} {'REV':<4} {'WS':<10} {'WORKER':<16} {'HLP':<4} BRIEF",
-        "-" * 92,
-    ]
-    for r in runs:
-        ws = (r.get("workspace") or {}).get("lifecycle", "-")
-        att = r.get("latest_attempt")
-        if att:
-            st_tag = att["live"]["status"] if att["status"] == "running" else att["status"]
-            worker_col = f"{st_tag}({_fmt_duration(att['elapsed_sec'])})"
-        else:
-            worker_col = "-"
-        hlp = f"{r['running_helpers']}/{r['helper_count']}" if r["helper_count"] else "-"
-        lines.append(
-            f"{r['id'][:8]:<10} {r['next']:<10} #{r['revision']:<3} {ws:<10} "
-            f"{worker_col:<16} {hlp:<4} {r['brief']}"
-        )
-    if data["overlaps"]:
-        lines.append("")
-        lines.append("OVERLAP WARNINGS (same repo file touched by multiple worktrees):")
-        for ov in data["overlaps"]:
-            lines.append(f"  ! {ov['path']}  runs={','.join(ov['runs'])}  repo={ov['repo']}")
-    return "\n".join(lines)
-
-
-def format_status(info: dict) -> str:
-    lines = [
-        f"Run:      {info['id']} ({info['run']})",
-        f"State:    next={info['next']} | rev=#{info['revision']} ({info['last_actor']}:{info['last_kind']}) | feedback={info['used']}/{info['limit']}",
-        f"Roles:    worker={info['worker']} | reviewer={info['reviewer']}",
-        f"Brief:    {info['brief']}",
-    ]
-    sess_bits = []
-    if info.get("session_origin"):
-        sess_bits.append(f"origin={info['session_origin']}")
-    if info.get("session_id"):
-        sess_bits.append(f"sid={info['session_id']}")
-    if info.get("fork_from_session"):
-        sess_bits.append(f"fork_from={info['fork_from_session']}")
-    if info.get("forked_from_session"):
-        sess_bits.append(f"forked_from={info['forked_from_session']}")
-    if sess_bits:
-        lines.append(f"Session:  {' | '.join(sess_bits)}")
-    if isinstance(info.get("partner"), dict):
-        pm = info["partner"]
-        lines.append(
-            f"Partner:  owner={pm.get('owner_id', '-')} | mode={pm.get('mode', '-')} | "
-            f"kind={pm.get('kind', '-')} | action={pm.get('action', '-')}"
-        )
-    if info.get("issue"):
-        lines.append(f"Issue:    {info['issue']}")
-    if info.get("unresolved_steering_count"):
-        lines.append(f"Steering: {info['pending_steering_count']} queued, {info['unresolved_steering_count']} unresolved")
-    if info.get("verifications"):
-        v = info["verifications"][-1]
-        lines.append(f"Verify:   {v['verify_id']} policy={v['policy']} status={v['status']} sha={str(v.get('checkpoint_sha') or '')[:8]}")
-    if info.get("helpers"):
-        lines.append(f"Helpers:  {len(info['helpers'])} total:")
-        for h in info["helpers"]:
-            lines.append(f"  - {h['name']} [{h['provider']}/{h['workspace_mode']}] status={h['status']} landed={h['landed']} files={len(h['files'])}")
-    ws = info.get("workspace")
-    if ws:
-        extra = f" | accepted={ws['accepted_sha'][:8]}" if ws.get("accepted_sha") else ""
-        lines.append(f"Worktree: {ws['mode']} ({ws['lifecycle']}{extra}) -> {ws.get('worktree_path') or '-'}")
-    att = info.get("latest_attempt")
-    if att:
-        lines.append(
-            f"Attempt:  #{info['attempt_count']} gate=#{att['gate_seq']} provider={att.get('provider')} "
-            f"status={att['status']} live={att['live']['status']} elapsed={_fmt_duration(att['elapsed_sec'])}"
-        )
-    stream = info.get("stream")
-    if stream and stream.get("exists"):
-        u = stream["usage"]
-        lines.append(f"Stream:   events={stream['total_events']} turns={stream['turns']} tokens(in={u['input_tokens']}, out={u['output_tokens']})")
-        sub_calls = stream.get("subagent_calls") or []
-        if sub_calls:
-            parts = []
-            for sc in sub_calls[:5]:
-                m = sc.get("model") or "-"
-                e = sc.get("reasoning_effort") or "-"
-                st_tag = sc.get("status") or "-"
-                parts.append(f"{m}/{e}[{st_tag}]")
-            more = f" (+{len(sub_calls) - 5})" if len(sub_calls) > 5 else ""
-            lines.append(f"Subagents: {len(sub_calls)} call(s) ({', '.join(parts)}{more})")
-        for ev in stream["recent"]:
-            lines.append(f"  [{ev['idx']:>3}] {ev['kind']:<6} {ev['summary']}")
-    noise = re.compile(r"^(?:WARNING:\s*This thread is configured to ask a human for approval"
-                       r"|- To (?:review requests yourself|change the thread's saved reviewer|disable approval prompts))", re.I)
-    errors = [line for line in info.get("stderr_tail") or [] if not noise.match(line.strip())]
-    if errors:
-        lines.append("Stderr tail:")
-        for l in errors:
-            lines.append(f"  | {l}")
-    return "\n".join(lines)
-
-
-def tail_run(run_dir: Path, follow: bool = False, interval: float = 1.0, last_n: int = 15) -> None:
-    run_dir = Path(run_dir).resolve()
-    seen_board = 0
-    seen_stream: dict[str, int] = {}
-    first = True
+def tail_run(run_dir, follow=False, interval=1., last_n=15):
+    seen = {}
     while True:
-        state = load(run_dir)
-        events = state.get("events", [])
-        to_show = events[-last_n:] if first else [e for e in events if e["seq"] > seen_board]
-        if to_show:
-            seen_board = to_show[-1]["seq"]
-        for e in to_show:
-            print(f"[board #{e['seq']}] {e['actor']} {e['kind']} ({e['time']}): {_clip(e['body'], 100)}", flush=True)
-        attempts = state.get("attempts", [])
-        if attempts:
-            a = attempts[-1]
-            aid = a["attempt_id"]
-            parsed = parse_events(Path(a["attempt_dir"]) / "events.jsonl", tail_n=200)
-            prev_idx = seen_stream.get(aid, 0)
-            new_ev = [ev for ev in parsed["recent"] if ev["idx"] > prev_idx]
-            if first and not prev_idx:
-                new_ev = new_ev[-last_n:]
-            for ev in _safe_output(new_ev):
-                print(f"[stream {aid[:8]}:{ev['idx']}] {ev['kind']:<6} {ev['summary']}", flush=True)
-            if new_ev:
-                seen_stream[aid] = new_ev[-1]["idx"]
-        first = False
-        if not follow:
+        info = run_status(run_dir, 200 if seen else last_n, compute_files=False)
+        aid = (info['latest_attempt'] or {}).get('attempt_id', '')
+        for key, rows, fmt in [('board', info['board_events'], '{actor} {kind} {preview}'),
+                               (aid, (info['stream'] or {}).get('recent', []), '{kind} {summary}')]:
+            for row in rows:
+                idx = row.get('seq') or row['idx']
+                if idx > seen.get(key, 0):
+                    print(f'[{key[:8]}:{idx}]', fmt.format(**row), flush=True)
+                    seen[key] = idx
+        live = (info['latest_attempt'] or {}).get('live', {})
+        if not follow or info['next'] == 'closed' and not live.get('alive'):
             return
-        if state["next"] == "closed" and not any(runtime.process_liveness(a)["alive"] for a in attempts):
-            print("[tail] run closed and no live attempts.", flush=True)
-            return
-        time.sleep(max(0.2, interval))
+        time.sleep(max(.2, interval))
+
+def panel_action(st):
+    status, pid = st['status'], st['panel_id']
+    step = dict(ready_to_lock='lock-spec', spec_locked='execute', r2_challenge_required='challenge-r2',
+                escalate_to_user='resolve-escalation').get(status)
+    suffix = ' --choice CHOICE' if step == 'resolve-escalation' else ''
+    if status in ('collecting_r1', 'collecting_round'):
+        first, n = status == 'collecting_r1', st.get('current_round')
+        received = st['r1_submissions'] if first else st['rounds'].get(str(n), {})
+        todo = [a for a in st['profile']['analysts'] if a['role_id'] not in received]
+        auto = [a['role_id'] for a in todo if a['provider'] not in ('host', 'manual')]
+        step = 'arbitrate'
+        if todo and (first or n):
+            step = ('run-' if auto else 'submit-') + ('r1' if first else 'round')
+            suffix = '' if first else f' --round {n}'
+            if not auto:
+                suffix += f" --role {quote(todo[0]['role_id'])} --file FILE"
+            elif first:
+                suffix += ' --roles ' + quote(','.join(auto))
+    group = 'panel' if step != 'execute' and (step or status in ('paused', 'stopped')) else 'pipeline'
+    return step, f"{group} {step or 'status'} {pid}{suffix}"
+
+def _finish(lines, command, root):
+    footer = '\nNext: relay ' + command + (' --state-root ' + quote(str(root)) if root else '')
+    return redact('\n'.join(lines)).encode()[:max(0, 2047 - len(footer.encode()))].decode(errors='ignore') + footer
+
+def panel_summary(root, operation, result, state_root=None):
+    pid = result['panel_id']
+    st = result if operation == 'init' else panel.load_panel(root, pid)
+    directory, submissions = panel.panel_dir(root, pid), st['r1_submissions']
+    prof = roles.WorkflowProfile.from_dict(st['profile'])
+    lines = [f"panel_id: {pid} {st['status']} R1: {len(submissions)}/{len(prof.analysts)}",
+             f"panel_dir: {directory} Lead: {prof.lead_analyst.role_id}"]
+    for e in st.get('interventions', []):
+        if e.get('round') and e['round'] == st.get('current_round'):
+            lines.append("User question {id} -> {target} (user_answers): {text}".format(**e))
+    for n, entries in st.get('rounds', {}).items():
+        lines.extend(f"R{n} {rid}: {_clip(row['stance_summary'])}" for rid, row in entries.items())
+    if operation == 'init':
+        lines.append(format_roles_table(prof))
+    else:
+        arb = st.get('arbitration') or {}
+        lines.append(f"Decision: {arb.get('decision')} {arb.get('adopted_approach')} r1/*.json" +
+                     (' arbitration.md' if arb else '') + (' spec.md' if st.get('spec') else ''))
+        lines.append(_clip((result.get('r2_summary') or {}).get('rationale')))
+        for a in prof.analysts:
+            rid = a.role_id
+            if rid not in submissions:
+                lines.append(f'Missing R1: {rid}')
+                continue
+            with suppress(ValueError, OSError, AttributeError, RecursionError):
+                row = json.loads(panel_io.read_text(root, panel_io.r1_path(root, directory, rid)))
+                lines.append(f"{rid} [{row.get('approach_id')}] {_clip(row.get('stance_summary'))} "
+                             f"Risk: {_clip((row.get('risks') or [''])[0], 80)}")
+    return _finish(lines, panel_action(st)[1], state_root)
+
+def pipeline_summary(result, state_root=None):
+    pid = result["panel_id"]
+    package = result.get("review_package") or {}
+    last = (result.get("rounds") or [{}])[-1]
+    turn = result.get("next") or last.get("next_after_post")
+    sha, revision = (result.get(k) or package.get(k) or last.get(k) for k in ('checkpoint_sha', 'revision'))
+    verification = store.delivery_check(result, sha, revision) or package.get('verification') or {}
+    gate = verification.get("status") or last.get("verification_status") or "-"
+    verdict = result.get("verdict") or last.get("effective_verdict") or "-"
+    lines = [f"panel_id: {pid}  status: {result['status']}", f"Run: {result['run_path']}",
+             f"Next turn: {turn or '-'}  Revision: {revision or '-'}  Verdict: {verdict}",
+             f"SHA: {sha or '-'}  Verification: {gate}"]
+    for key, value in (("Guard", result.get("guard_note") or last.get("guard_note") or package.get("coverage_gap")),
+                       ("Reason", result.get("reason")), ("Summary", last.get("summary")),
+                       ("Review", package.get("review_md")), ("Patch", package.get("changes_patch"))):
+        if value:
+            lines.append(f"{key}: {_clip(value, 250)}")
+    action = "review" if turn == "reviewer" and not package else "status"
+    return _finish(lines, f"pipeline {action} {pid}", state_root)
+
+def format_roles_table(prof):
+    weights = prof.normalized_weights()
+    lines = [f"{prof.name}  lead={prof.lead_analyst.role_id}"]
+    for role in prof.all_roles().values():
+        share = f"  {weights[role.role_id]:.2%}" if role.role_id in weights else ""
+        lines.append(f"{role.role_id}  {role.provider}:{role.model or '-'}  effort={role.effort or '-'}  "
+                     f"{role.authority}{share}  {role.dispatch_mode}")
+    return "\n".join(lines)
+
+def roles_summary(prof):
+    weights, lead = prof.normalized_weights(), prof.lead_analyst.role_id
+    data = dict(prof.to_dict(), normalized_weights=weights, lead_analyst=lead)
+    for a in data["analysts"]:
+        a.update(normalized_weight=round(weights[a["role_id"]], 6), is_lead=a["role_id"] == lead)
+    return data

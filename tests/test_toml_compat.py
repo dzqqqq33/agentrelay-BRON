@@ -29,3 +29,13 @@ ready = true
     assert config.loads_toml(text) == {"meta": {"sources": ["a#]", ['b"[', "c,"]], "ready": True}}
     with pytest.raises(ValueError, match="Unclosed"):
         config.loads_toml("sources = [\n 1, # ]")
+
+
+def test_fallback_provider_keys():
+    text = """[providers.my-cli.env]
+LABEL = "one # two"
+[providers."peer.2".capabilities]
+resume = false
+"""
+    providers = config._loads_toml_fallback(text)["providers"]
+    assert providers == {"my-cli": {"env": {"LABEL": "one # two"}}, "peer.2": {"capabilities": {"resume": False}}}

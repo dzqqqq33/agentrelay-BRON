@@ -224,29 +224,23 @@ relay partner list-forks --json
 
 ---
 
-### Workflow 5: Modular Roles, Capability-Weighted Panel & Dual-Mode Pipeline (`roles` / `weights` / `panel` / `pipeline`)
+### Workflow 5: Modular Roles, Weighted Panel & Dual-Mode Pipeline (`roles` / `panel` / `pipeline`)
 
-Best for complex architecture or multi-file tasks where N≥2 models should analyze blind first, dynamically shift authority by task capability focus, lock an immutable SHA-256 specification, and execute with either cross-vendor review or audited in-session subagent delegation.
+Best for complex architecture or multi-file tasks where N≥2 models should analyze blind first, use configured analyst weights, lock an immutable SHA-256 specification, and execute with either cross-vendor review or audited in-session subagent delegation.
 
 ```bash
 OWNER="chat-session-03"
 REPO="/path/to/your/repo"
 
-# 1. Inspect available capability focus categories & preview dynamic Lead switching
-relay weights categories
-relay weights recommend --profile configs/roles.example.toml --focus coding
-relay weights recommend --profile configs/roles.example.toml --focus writing,long_context
-
-# Optional: preview hot-swapped roles with dynamic focus weights
+# 1. Preview analyst roles and weights
 relay roles show --profile configs/roles.example.toml \
-  --override analysis.challenger=gemini:gemini-2.5-pro:high \
-  --focus long_context
+  --override analysis.challenger=gemini:gemini-2.5-pro:high:0.45
 
-# 2. Initialize panel with automatic benchmark weighting (recorded in panel.json)
+# 2. Initialize a panel with the configured weights
 PANEL=$(relay panel init --json \
   --brief "Design and implement incremental cache compaction with rollback safety." \
   --repo "$REPO" --owner "$OWNER" \
-  --profile configs/roles.example.toml --focus coding \
+  --profile configs/roles.example.toml \
   --verify-cmd "pytest -q" | python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
 
 # 3. Blind R1: submit Host stance + run CLI analysts in parallel isolated partner slots

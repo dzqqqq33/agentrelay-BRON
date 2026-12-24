@@ -1,4 +1,4 @@
-from agent_relay import verification, mcp_server
+from agent_relay import verification, panel_io
 import os
 import unittest
 from unittest.mock import patch
@@ -8,7 +8,7 @@ class RedactionTests(unittest.TestCase):
     def test_usage(self):
         plain = "token cost, token budget, token=4096 max_tokens: 128k token: 1.5M token=demo secret sauce password: reset"
         self.assertEqual(verification.redact(plain), plain)
-        self.assertEqual(mcp_server._clean(plain), plain)
+        self.assertEqual(panel_io._clean(plain), plain)
 
     def test_credentials(self):
         for value in ["abC12345", "secret-value", "longopaquecredential", "sk-" + "a"*14,

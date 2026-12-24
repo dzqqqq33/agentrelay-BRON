@@ -20,9 +20,22 @@ Single-host, single-account, file-backed relay protocol for cooperating local CL
 | Delivery accepted | `reviewer` / `user`: `ACCEPT` (locks `accepted_sha` to reviewed delivery) | `closed` |
 | Human pause / terminate | `user`: `PAUSE` / `STOP` | `user` / `closed` |
 
+### State and locking
+
+| State | Writer and lock | What readers see |
+| --- | --- | --- |
+| Run | `store.py` holds the run's board lock during a transition and replaces files atomically. | `state.json` determines the gate. `board.md` renders it for humans. |
+| Panel | `panel.py` serializes submissions, arbitration, moderator actions and spec locking with the panel lock. | `panel_io.py` checks paths and bounds artifact reads. Execution verifies the locked spec digest. |
+| Partner | `partner.py` locks an owner and slot for each transaction. Handoff takes both slot locks in owner order. | The main session, forks, pending notes and delivery receipts stay together in the slot record. |
+| Landing | `checkpoint.py` holds an exclusive lock on the target repository directory. | Candidate tests can release the board lock while the repository lock remains held. A second landing on that target fails immediately. |
+
+`observe.py` reads one board version for each run snapshot. The CLI and `server.py` use that snapshot for run lists and status. The Antigravity side pane calls the CLI and consumes the same JSON. Recent stream events, stderr, patches and log previews have separate limits. The detail view retains the full board events. Use the artifact paths for complete logs and patches.
+
+`runtime.py` records a launch under the board lock, waits outside it and reconciles the receipt. Before signaling a process group it checks the recorded process identity. `verification.py` runs trusted commands in a separate session and bounds and redacts the output.
+
 ### Write retries and cancellation
 
-For post, steering, cancellation and verification operations, the run stores a SHA-256 digest of the operation and parameters serialized as sorted, compact UTF-8 JSON. While the receipt is retained, the same `request_id` and arguments replay the result before gate checks. Changed arguments return `IDEMPOTENCY_CONFLICT`. A pending receipt returns `REQUEST_IN_PROGRESS`. Inspect state before retrying. Completed receipts are bounded to 100 per run. MCP additionally scopes request IDs by tool and acting identity.
+For post, steering, cancellation and verification operations, the run stores a SHA-256 digest of the operation and parameters serialized as sorted, compact UTF-8 JSON. While the receipt is retained, the same `request_id` and arguments replay the result before gate checks. Changed arguments return `IDEMPOTENCY_CONFLICT`. A pending receipt returns `REQUEST_IN_PROGRESS`. Inspect state before retrying. Completed receipts are bounded to 100 per run.
 
 The dashboard sends `expected_revision`, `expected_attempt_id` and a stable request ID to `/api/pause`. A changed gate or mismatched active attempt gives HTTP 409 before any transition. Web pause and stop control dispatch only. For process cancellation, scope queries distinguish `active`, `inactive` and `unknown`. A failed systemd query leaves termination unconfirmed. Inspect the reason and process identity before further action.
 
@@ -135,90 +148,20 @@ Queued notes count toward the unresolved total and cannot be waived. Send `REVIS
 - Verification commands run in a sanitized environment with all `*_API_KEY` / `*_TOKEN` / `*_SECRET` variables stripped.
 - `relay serve` binds strictly to `127.0.0.1`, enforces `Host` + same-origin `Origin` + one-time bootstrap token exchange, and returns `409 Conflict` on stale gate/SHA writes.
 
-## 8. Modular Panel, Benchmark Weighting & Pipeline Invariants
+## 8. Modular Panel and Pipeline Invariants
 
 - **Unified reasoning effort & stream error resilience**:
   - `translate_effort(provider, effort)` maps `low|medium|high|xhigh|max` cleanly (`codex`: `-c model_reasoning_effort=...` with `max -> xhigh`; Anthropic-compatible CLIs: `--effort ...` with `xhigh -> max`; `gemini`: recorded `effort_ignored=true`; `generic`: `RELAY_EFFORT`).
   - `inspect_stream` separates fatal errors (`turn.failed`, Claude `result.is_error == true`) from transient transport errors (e.g., Codex `Reconnecting... 3/5`): transient `error` events followed by `turn.completed` are recorded in `warnings` with `is_error = false`.
-- **Capability weighting & dynamic Lead (`relay weights`)**:
-  - Supports 6 focus categories (`overall`, `coding`, `reasoning`, `long_context`, `writing`, `multimodal`) and comma combinations.
-  - Temperature Softmax uses default bounds `[0.15, 0.80]`. For N analysts, if `N * min_weight > 1 + 1e-12`, the effective minimum becomes `1/N`. If `N * max_weight < 1 - 1e-12`, the effective maximum becomes `1/N`. A single entry gets weight 1.
-  - At the default floor, **N >= 7** forces an effectively uniform allocation. Weights round to four decimals and one entry absorbs the residual to keep the sum at 1. Seven equal scores yield one `0.1426` and six `0.1429`, so rounding can cross the effective floor. Lower the configured floor below `1/N` to retain score differences. Lead election uses effective scores first, then ranked status, final weight and declaration order. Unranked models receive a fallback score.
+- Relay normalizes the analyst weights in the profile. The highest-weight explicit lead takes priority. Without a designated lead, the highest-weight analyst leads. Ties follow profile order.
 - **Read-only HTTP transport (`openai_compat_http`)**:
   - For analysis (R1/R2) and review, `deepseek`, `kimi` and `glm` select HTTP when the default Claude CLI is absent and a matching environment key is present. The result records `fallback_from=claude`. An explicit CLI override disables fallback. A started CLI failure never triggers an HTTP retry.
   - Explicit `deepseek_api`, `kimi_api`, `glm_api` and `openai_compat` use stateless chat completions. Execution requires a tool CLI. HTTP sends the prompt, schema when supplied and at most 8 KiB of redacted workspace names. Redirects are disabled. The adapter uses the role timeout and a 2 MiB response cap. It extracts a JSON answer from `content`, then tries `reasoning_content`. Raw reasoning and authentication headers stay out of HTTP event records. HTTP R1 suggestions cannot supply a verification command.
 - **Tiered evidence-weighted arbitration & SHA-256 spec locking (`relay panel`)**:
   - Blind R1 uses separate read-only CLI sessions or stateless HTTP requests and validates structured answers.
-  - Pure subjective disagreement adopts the highest-weight camp / dynamic Lead immediately while preserving minority dissent and risks.
+  - Pure subjective disagreement adopts the highest-weight camp / configured lead immediately while preserving minority dissent and risks.
   - Verified hard evidence (`code_line`, `test_output`, `math_proof`, `experiment_metric` with `verified: true` and non-empty `ref`, independently attested via `--checked-by` on the submitted file) from a dissenting camp triggers at most `max_challenge_rounds` (default `1`) targeted R2 verification; unresolved deadlocks escalate to `user`.
   - `lock-spec` embeds a canonical SHA-256 `spec_digest` into both `spec.json` and `spec.md`; `pipeline` verifies the digest before execution and review.
 - **Dual execution modes & automated read-only CLI review (`relay pipeline`)**:
   - `separate_session`: executes in an isolated worktree & partner slot, then runs a read-only CLI Reviewer (`ACCEPT` / `REVISE` / `ESCALATE`) that cannot bypass unresolved user steering or unsatisfied mandatory verification gates.
   - `in_session_subagent`: reuses the bound lead session via `--worker-session`, delegates implementation to a native in-session subagent, reviews in-place, and records `subagent_audit` from `events.jsonl` plus bounded 40-line read-only Codex child rollout backfill (`model`, `reasoning_effort`, `agent_path`).
-
-## 9. MCP over stdio
-
-Start `relay mcp [--state-root DIR] [--run UUID] [--role operator|reviewer|worker|readonly] [--readonly]` as a local subprocess. Each connection handles requests serially. No HTTP listener or MCP SDK is required.
-
-### Connection and errors
-
-1. Send a JSON-RPC 2.0 `initialize` request with `protocolVersion`, `clientInfo` (name and version) and `capabilities`. Check the returned version, server identity and tools/resources capabilities. Supported versions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`. The server proposes `2025-11-25` for an unknown version. Disconnect if the proposed version is unsuitable.
-2. Send `notifications/initialized` without an ID to complete the [handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Use `ping` to check liveness. Notifications receive no reply and cannot invoke tools.
-3. Discover tools and argument schemas with `tools/list`. Call `tools/call` with a tool `name` and an `arguments` object. Each request needs its own JSON-RPC ID. Use `resources/list` and `resources/read` with an exact URI for read-only data. Close stdin to finish.
-
-[Standard stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) carries one UTF-8 JSON object per line. A compatibility extension accepts a `Content-Length` header, a blank line and exactly that many UTF-8 bytes. Each response uses its request's framing. Limits are 8 KiB for headers, 1 MiB for requests and 4 MiB for responses. Malformed messages with a known boundary allow recovery. A lost frame boundary can end the connection. Stdout carries protocol frames only.
-
-JSON-RPC errors distinguish parse failures (`-32700`), invalid requests (`-32600`), unknown methods (`-32601`), invalid protocol parameters or unknown tools (`-32602`) and internal failures (`-32603`). [Tool results](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) include text in `content` and an object in `structuredContent`. Check `isError` for argument, permission and board conflicts. Inspect the verification outcome separately before relying on a test result.
-
-### Permissions and state
-
-| Effective role | Reads in scope | Allowed writes |
-| --- | --- | --- |
-| `operator` (default) | All | All tools below, subject to the board and verification gates |
-| `worker` | All | `relay_post` as worker for `NEED_DECISION`, `READY_FOR_REVIEW`, `BLOCKED` |
-| `reviewer` | All | `relay_post` as reviewer for `ANSWER`, `REVISE`, `ACCEPT`, `ESCALATE` |
-| `readonly` | All | None |
-
-`--readonly` overrides the role. Discovery and direct calls enforce the same permissions. The server trusts the local launcher to assign roles. Only an operator recording a human decision may post as `user`.
-
-`--state-root` selects the relay home, otherwise the server uses `RELAY_HOME` or the default relay home. The server derives its state directories and trusted configuration from that home, ignoring separate root and file overrides. A bound `--run` filters the run list, requires that ID on run calls and removes panel and partner access. Weight queries remain available. Read-only calls do not create boards, locks or partner records, migrate state or requeue backflow.
-
-Resources are `relay://runs`, `relay://runs/<UUID>/status`, `relay://runs/<UUID>/board`, `relay://panels`, `relay://panels/<panel_id>/state` and `relay://panels/<panel_id>/spec`. Board text comes from current state. Status and patch reads use the board snapshot without scanning external provider sessions. Spec reads check the locked digest and withhold the verification command. The run list resource includes inactive runs. Use literal IDs without percent encoding, query strings or fragments. Resources cannot select arbitrary files.
-
-### Tool arguments
-
-All 23 tools are available to an unbound operator. The live `inputSchema` defines required fields, types, bounds and enums. Unknown fields are rejected.
-
-| Read tool | Inputs and purpose |
-| --- | --- |
-| `relay_list_runs` | Set `include_all` to include closed runs. |
-| `relay_get_status` | `run_id` and optional `tail` for event previews (0–100, default 10). For paged JSON text set `detail` to `events`, `steering` or `verifications`. |
-| `relay_get_diff` | `run_id` and `mode` of `full`, `incremental` or `review` for the delivery checkpoint. The default is `full`. Follow `next_cursor` while `truncated` and verify `checkpoint_sha` on every page. |
-| `relay_list_panels`, `relay_get_panel` | List panels or inspect one by `panel_id`. |
-| `relay_partner_show`, `relay_partner_backflow_list` | Supply `owner_id` and optionally `slot`. Show supports `all_slots`. |
-| `relay_weights_categories`, `relay_weights_recommend` | Inspect capability categories or request weights for `models` and `focus`. |
-
-Run writes take `run_id`. Read status first to obtain the current revision, delivery SHA and verification identifiers.
-
-| Write tool | Inputs and effect |
-| --- | --- |
-| `relay_post` | Supply `actor`, `at`, `kind` and `body`. Use `expected_sha` to pin review, `red` to escalate a worker request and `steer_dispositions` for the objects in section 3. The server binds each decision to its delivery. |
-| `relay_steer`, `relay_steer_clear` | Queue `body` with optional `resume` and `expected_revision`, or cancel pending notes by `target` (ID or `all`). |
-| `relay_cancel` | Use `action` of `PAUSE` (default) or `STOP` and an optional `reason`. Copy the active `attempt_id` to `expected_attempt_id`. Inspect each termination result, especially `unknown`. |
-| `relay_verify_approve`, `relay_verify_waive` | Supply `verify_id` and matching `sha`. A waiver requires a `reason`. |
-| `relay_verify_run` | Supply `verify_id` and optionally `sha`. Only a queued verification can start. Check `executed` and `status` to distinguish a skipped call from a passed or failed check. |
-| `relay_land` | Use `dry_run` to check applicability, `commit_msg` to commit, `clean` to remove the workspace after landing. See the candidate controls below. |
-| `relay_partner_backflow_resolve`, `relay_partner_backflow_requeue` | Supply `owner_id`, `note_id`, `batch_id`, `actor` and optional `slot`. Resolve with `disposition` and `evidence` or `reason`, optionally `resolved_run` and `resolved_sha`. Requeue with `reason` and optional `delivered_run` and `attempt`. |
-| `relay_panel_init` | Supply inline `brief` text and a `repo` inside the state root. Optional inputs include `panel_id`, `owner_id`, `focus`, `approach_options` and `default_approach_id`. File-like brief text is literal. |
-| `relay_panel_submit_r1` | Supply `panel_id`, `role_id` and a structured R1 `payload`. MCP submissions retain `proposed_verify_cmd` as evidence only. Arbitration excludes these proposals when selecting a command for the pipeline. |
-| `relay_panel_arbitrate`, `relay_panel_lock_spec` | Supply `panel_id`. Arbitration leaves challenges for explicit follow-up. Only a ready panel can lock. Neither tool launches analysts. |
-
-### Execution and retries
-
-Use a stable `request_id` for retries of the same post, steer, clear, cancel or verification operation. Changed parameters return `IDEMPOTENCY_CONFLICT`. The cache separates tools and acting identities. Use a new key for a new intent. A client timeout can leave a verification or landing in progress. Query status before retrying and inspect any interrupted publication as described in section 2.
-
-Status detail and diff pages accept `cursor` and `max_bytes` (4–65536, default 12288). Concatenate text before parsing. A changed file invalidates the cursor. The per-session redacted cache expires after 60 seconds and holds up to 16 entries or 32 MiB. Use `structuredContent` for data and inspect error fields `code`, `field`, `current_revision`, `retryable` and `next_action`.
-
-For a moved target, choose either `approve_reverify` or the exact registered `verify_cmd`. Recovery, synchronization retries and skipping revalidation require the local CLI. Inspect an interrupted verification and its process before approving a new attempt.
-
-Treat local state, registered workspaces and commands as trusted. A registered Git workspace may be outside the state root. A detached Git worktree shares repository data and provides no process sandbox. Output is bounded and redacted. Keep credentials out of board text, patches, briefs and test output because these can reach the connected client.

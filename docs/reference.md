@@ -1,6 +1,6 @@
 # agent-relay reference
 
-[Home](../README.md) · [CLI](#everyday-usage) · [Helpers](#helpers-and-verification) · [MCP tools](#tool-arguments) · [Inbox](#action-required-inbox) · [Partners](#partner-binding--session-seeding-quickstart) · [Profiles](#modular-roles-capability-weighting--panel-pipeline) · [Troubleshooting](#troubleshooting)
+[Home](../README.md) · [CLI](#everyday-usage) · [Helpers](#helpers-and-verification) · [Inbox](#action-required-inbox) · [Partners](#partner-binding--session-seeding-quickstart) · [Profiles](#modular-roles-static-weighting--panel-pipeline) · [Troubleshooting](#troubleshooting)
 
 Run examples from the checkout root. Use `relay --help` to list commands and
 `relay <command> [subcommand] --help` for flags, defaults and accepted values.
@@ -10,7 +10,7 @@ Run examples from the checkout root. Use `relay --help` to list commands and
 | Scenario | Recommended Mode | Why |
 | --- | --- | --- |
 | Collaborative analysis, joint debugging, build-and-review loops, or gated verification | **`agent-relay` (default)** | Ordered `--at <rev>` gates, SHA-locked worktrees, `steer` soft-steering, zero-token live observability, and automatic `--partner` session reuse. |
-| Multi-agent (N≥2) blind design + benchmark weighting + decoupled execution & CLI review | **Modular Panel → Pipeline (`relay roles / weights / panel / pipeline`)** | Dynamic benchmark Softmax weights & Lead switching across 6 capability categories, tiered evidence-weighted arbitration, SHA-256 locked specs, and `separate_session` or audited `in_session_subagent` execution. |
+| Multi-agent blind design and independent review | **Modular Panel → Pipeline** | Configure roles and weights, arbitrate differences, then lock and execute the spec. |
 | Structured cross-model debate (logic, design, or methodology disagreement) | **R1 Double-Blind → `agent-relay`** ([`cross-model-debate`](../skills/cross-model-debate/SKILL.md)) | `relay partner resolve --mode debate` isolates Peer R1 in a fork so R1 stays blind; substantive conflicts then move onto an `agent-relay` board (`--worker-session <r1_peer_sid>`) and backflow conclusions to the main partner. |
 | Simple, deterministic, one-way, one-shot task | **Direct provider CLI dispatch** | Minimal overhead; still coordinate with `relay partner resolve / record-launch / record-finish` so concurrent dispatches never corrupt the primary partner session. |
 | Homogeneous same-platform parallel subtasks | **Host-native subagents** (or `relay helper` inside a relay run) | Fast fan-out inside one vendor; use `relay helper` when a relay worker needs cross-vendor or Git-worktree-isolated depth-1 helpers. |
@@ -24,19 +24,18 @@ See [docs/workflows.md](../docs/workflows.md) for the complete routing guide, pa
 See [Skill installation](../README.md#install-as-a-skill-30s) and [conversation examples](../README.md#use-in-conversation).
 The Codex + DeepSeek example uses Codex CLI for execution and review. With only Claude Code installed, select Claude Code for both roles.
 
-Run `relay roles show` to see the active source and preferences. `relay roles save-default --no-ask-focus` reuses the current template and skips future weighting questions. `--ask-focus` restores the optional one-round question. Older profiles default to `ask_focus = true`. Say “直接默认” to skip it once. These preferences guide conversation. The CLI stays non-interactive.
+Run `relay roles show` to inspect the profile. Use `relay roles save-default` to save it with any overrides.
 
 Set `CURRENT_MODEL` to the actual model ID reported by your host before saving this template. Refresh the override when the host changes.
 
 ```bash
 relay roles save-default --profile configs/codex-deepseek.example.toml \
   --override "analysis.lead=host:${CURRENT_MODEL:?set the actual host model}:none" --override analysis.lead.authority=lead \
-  --override analysis.challenger.authority=challenger --override execution.worker=::medium \
-  --focus overall --no-ask-focus
+  --override analysis.challenger.authority=challenger --override execution.worker=::medium
 relay roles show
 ```
 
-Use `--output PATH` for a separate TOML file, then `relay roles show --profile PATH` to inspect it. `--focus` applies weights and saves the selected `default_focus`. `--benchmarks PATH` saves the benchmark file location. Explicit question flags take precedence over `--override benchmarks.ask_focus=false`. Saving omits role environment mappings. The default path follows `RELAY_ROLES_FILE` or `RELAY_HOME` when configured. Use `--json` for the saved path and full profile.
+Use `--output PATH` for a separate TOML file, then `relay roles show --profile PATH` to inspect it. Saving omits role environment mappings. The default path follows `RELAY_ROLES_FILE` or `RELAY_HOME`. Use `--json` for the saved path and profile.
 
 ---
 
@@ -73,7 +72,7 @@ PROFILE=configs/codex-deepseek.example.toml
 relay providers check --profile configs/codex-deepseek.example.toml
 ```
 
-Check that Codex is available and the DeepSeek key shows `SET`. With no Claude Code CLI, the challenger uses built-in HTTP. To force HTTP on a machine with Claude Code, add `--override analysis.challenger=deepseek_api:deepseek-reasoner` to initialization. The example uses the profile's 55/45 weights. Add `--focus overall` for benchmark-based weights.
+Check that Codex is available and the DeepSeek key shows `SET`. With no Claude Code CLI, the challenger uses built-in HTTP. To force HTTP on a machine with Claude Code, add `--override analysis.challenger=deepseek_api:deepseek-reasoner` to initialization. The example uses the profile's 55/45 weights.
 
 ```bash
 REPO=/path/to/your/test-repo
@@ -187,38 +186,6 @@ printf '%s\n' 'Reviewed tests and scope.' | relay post "$RUN" --as reviewer --at
 
 Use the current gate and delivery SHA from `relay show "$RUN"`. Omit `--sha` for non-Git runs. See [the steering protocol](PROTOCOL.md#3-non-interrupting-soft-steering) for waivers, cancellations and reminders.
 
-### Connect an MCP client
-
-`relay mcp` runs a local stdio server using only the Python standard library. The default role is `operator`. Writable sessions return a risk reminder in `initialize.instructions` asking clients to confirm whether to switch to `--readonly` or narrow the role and run. This message does not suspend writes. For observation, start with `--readonly`. From the repository root, choose the registration command for [Codex](https://developers.openai.com/codex/mcp/) or [Claude Code](https://code.claude.com/docs/en/mcp).
-
-```bash
-codex mcp add relay -- "$PWD/bin/relay" mcp --readonly
-claude mcp add --transport stdio relay -- "$PWD/bin/relay" mcp --readonly
-```
-
-For a client that accepts an `mcpServers` map, install `relay` on its PATH or replace `relay` in `command` with the absolute path to `bin/relay`.
-
-```json
-{
-  "mcpServers": {
-    "relay": {
-      "command": "relay",
-      "args": ["mcp", "--readonly"]
-    }
-  }
-}
-```
-
-Ask the client to call `relay_list_runs`, then read `relay://runs/<UUID>/board`. To let a reviewer post on one board, replace `--readonly` with `--role reviewer --run <UUID>`. Use the ID from the list. Pass `--state-root <DIR>` to select the directory containing `runs/`, `partners/` and `panels/`.
-
-**Without restrictions the server grants operator access**, including verification, cancellation, panel writes and Git landing. Grant this only to a trusted client. A run binding limits scope but leaves the selected role's run permissions intact. See the [MCP contract](PROTOCOL.md#9-mcp-over-stdio) for roles, retries and trusted commands.
-
-### Tool arguments
-
-See the [23 MCP tools and argument tables](PROTOCOL.md#tool-arguments) and
-[execution and retries](PROTOCOL.md#execution-and-retries) for request IDs,
-pagination, timeouts and recovery.
-
 ### Action Required inbox
 
 `relay serve` opens a read-only overview. Click a run to inspect its gate, active attempt and sync status. User turns, unresolved steering IDs and failed syncs take priority over routine reviews, including failed sync after closure. Click a panel to see its next CLI command for R1, arbitration, escalation, locking or execution.
@@ -293,33 +260,27 @@ For `deferred` or `dismissed`, supply `--reason`. To retry an unresolved deliver
 
 ---
 
-## Modular Roles, Capability Weighting & Panel Pipeline
+## Modular Roles, Static Weighting & Panel Pipeline
 
-Compose N≥2 analysts, an isolated executor, and a read-only CLI reviewer declaratively in `roles.toml` (see [configs/roles.example.toml](../configs/roles.example.toml)) and weight analysts dynamically from [configs/benchmarks.example.toml](../configs/benchmarks.example.toml):
+Configure at least two analysts, an executor and a reviewer in [roles.toml](../configs/roles.example.toml). Relay normalizes analyst weights and gives priority to an explicit `authority = "lead"`.
 
 ```bash
-# 1. Inspect 6 capability dimensions (default: overall) & preview dynamic Lead switching
-relay weights categories
-relay weights recommend --profile configs/roles.example.toml --focus coding
-relay weights recommend --profile configs/roles.example.toml --focus writing,long_context
-
-# 2. Hot-swap any role or attribute via --override (zero TOML edits)
+# 1. Preview a role override
 relay roles show --profile configs/roles.example.toml \
-  --override analysis.challenger=gemini:gemini-2.5-pro:high \
-  --focus long_context
+  --override analysis.challenger=gemini:gemini-2.5-pro:high:0.45
 
-# 3. Run N>=2 blind R1 analysis -> tiered evidence-weighted arbitration -> SHA-256 locked spec
+# 2. Run N>=2 blind R1 analysis -> tiered evidence-weighted arbitration -> SHA-256 locked spec
 PANEL=$(relay panel init --json \
   --brief "Refactor scheduler retry loop and add regression coverage." \
   --repo /path/to/your/repo --owner workspace-alpha \
-  --profile configs/roles.example.toml --focus coding \
+  --profile configs/roles.example.toml \
   --verify-cmd "pytest -q" | python3 -c "import json,sys; print(json.load(sys.stdin)['panel_id'])")
 relay panel submit-r1 "$PANEL" --role analysis.host --file host_r1.json
 relay panel run-r1 "$PANEL"
 relay panel arbitrate "$PANEL"
 relay panel lock-spec "$PANEL"
 
-# 4. Execute in `separate_session` mode (default) + automated read-only CLI review & landing
+# 3. Execute in `separate_session` mode (default) + automated read-only CLI review & landing
 relay pipeline execute "$PANEL"
 relay pipeline review "$PANEL" --auto-approve-verify --auto-land
 
@@ -330,9 +291,6 @@ relay pipeline execute "$PANEL" \
   --override execution.worker.delegate_effort=xhigh \
   --override execution.worker.partner_slot=analysis.lead
 relay pipeline audit-delegation "$PANEL"
-
-# Refresh benchmark scores anytime from JSON:
-relay weights update --from-json scores.json --output ~/.agent-relay/benchmarks.toml
 ```
 
 ---
@@ -344,10 +302,9 @@ Run `relay providers` to inspect active profiles (customizable via `~/.agent-rel
 ```sh
 relay providers check --profile configs/codex-deepseek.example.toml
 relay providers check --profile configs/multi-model-kimi.example.toml --json
-relay weights check --force
 ```
 
-The offline check shows CLI availability, key presence and transport per role. It cannot validate account access or model availability. Change the model in the profile to match your account. The weights check uses the local snapshot and normally reminds once per day when stale.
+The offline check shows CLI availability, key presence and transport per role. It cannot validate account access or model availability. Change the model in the profile to match your account.
 
 For blind R1, challenges and review, `deepseek`, `kimi` and `glm` use Claude Code when installed. If the default CLI is absent and the matching key is set, Relay switches to stateless HTTP and records `transport=openai_compat_http` and `fallback_from=claude`. A failed CLI invocation never triggers a second request. Execution requires a tool CLI. See the [Codex and DeepSeek profile](../configs/codex-deepseek.example.toml) for session delegation and the [Kimi profile](../configs/multi-model-kimi.example.toml) for a DeepSeek worker.
 
@@ -418,22 +375,6 @@ Providers with `Fork = No` (such as `gemini`, `generic`, or custom TOML profiles
 - **Configuration templates**:
   - [configs/providers.example.toml](../configs/providers.example.toml) — provider endpoints & secret env mapping.
   - [configs/roles.example.toml](../configs/roles.example.toml) — modular multi-agent roles (`separate_session` & `in_session_subagent` modes).
-  - [configs/benchmarks.example.toml](../configs/benchmarks.example.toml) — date-stamped 6-category public model benchmark snapshot.
-
-## Benchmark refresh
-
-Run `relay weights sync --source aa --json` with `ARTIFICIAL_ANALYSIS_API_KEY` in the environment for the paginated [Artificial Analysis API](https://artificialanalysis.ai/data-api/docs). Use `--source url --url "$URL"` for a public JSON list or a `data` array. The custom endpoint receives no AA key. The default output is `~/.agent-relay/benchmarks.toml`. A failed download leaves the prior snapshot untouched.
-
-Without a key, look up public scores in a browser. Replace the illustrative date, model and scores below with observed values and cite the exact source. Save the JSON outside the repository.
-
-```json
-{"meta":{"snapshot_date":"2025-01-01","sources":["https://artificialanalysis.ai/"]},"models":{"example-model":{"overall":55,"reasoning":48}}}
-```
-
-Run `relay weights update --from-json "$PATCH" --output ~/.agent-relay/benchmarks.toml` and repeat the recommendation. Intelligence, coding and math indices map to overall, coding and reasoning. Other dimensions require corresponding evaluations. Missing values preserve prior scores when present. A snapshot date records the refresh date, not the age of every retained metric.
-
-Use an `[aliases]` table in the snapshot to map alternate names to model IDs. Provider prefixes, date suffixes, case and punctuation are ignored in matching. Built-ins include `ds`, `deepseek-r1`, `deepseek-v3` and `kimi`.
-
 ## Research rounds
 
 Standard panels default to one round. Use `panel init --mode research` for three rounds or `--min-debate-rounds N` to override the count (1–5). Profiles can set `min_debate_rounds` under `[arbitration]`. After blind R1, run `relay panel arbitrate "$PANEL"` to open the next required round. Each analyst submits once per round. A changed R1 discards downstream rounds. Moderated panels reject replacing R1 after later submissions.

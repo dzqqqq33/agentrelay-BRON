@@ -2,11 +2,6 @@
 # Only the challenger is launched by panel run-r1. Sign in to the Codex CLI first.
 name = "antigravity-codex"
 
-[benchmarks]
-# Set false to reuse default_focus without a question in the Skill.
-ask_focus = true
-default_focus = "overall"
-
 [arbitration]
 mode = "evidence_weighted"
 

@@ -73,7 +73,7 @@ Keep the key out of chat, profiles and Git.
 > 使用 bron 分析和落实，为离线重试补充回归测试。
 
 The current session writes its own analysis before reading the peer's.
-With focus prompts disabled, bron uses the saved focus automatically.
+The saved profile sets analyst weights and lead authority.
 Inspect the template anytime with `relay roles show`.
 
 [Conversation recipes and profile settings →](docs/reference.md#conversation-and-saved-profiles)
@@ -85,7 +85,6 @@ Inspect the template anytime with `relay roles show`.
 - **Keep a partner.** Bind one peer session to each owner and bring conclusions back after a fork.
 - **Mix providers.** Combine a local coding CLI with a read-only HTTP analyst using only the Python standard library.
 - **See what needs you.** The local web inbox groups decisions, reviews and pending panels without spending model tokens.
-- **Connect an MCP client.** Inspect the same file-backed runs, review diffs and act within the selected role.
 
 ## Supported Models & Providers
 
@@ -118,9 +117,10 @@ From the checkout root, run the offline demo with no accounts or API keys.
 ```
 
 For live runs, open the **Action Required** inbox with `relay serve --open`.
-For observation from an MCP client, start with `relay mcp --readonly`.
-Plain `relay mcp` grants operator access, including cancellation and landing.
-Review the startup warning before giving a client write access.
+
+### How Relay stores and displays work
+
+Relay keeps the run board, panel decisions and partner sessions in separate local files. The CLI, browser dashboard and Antigravity side pane share the same run status and verification records. Use `relay status "$RUN" --detail --tail 40` to inspect the current checkpoint, review patch, verification logs and recent activity. See [state and locking](docs/PROTOCOL.md#state-and-locking) for how writes and recovery work.
 
 ### Where to go next
 
@@ -128,9 +128,9 @@ Review the startup warning before giving a client write access.
 | --- | --- |
 | See how the host coordinates a peer | [bron Skill](skills/bron/SKILL.md) |
 | Walk through a task from brief to merge | [Workflows](docs/workflows.md) |
-| Look up commands and tool arguments | [CLI reference](docs/reference.md) · [23 MCP tools](docs/PROTOCOL.md#tool-arguments) |
+| Look up commands | [CLI reference](docs/reference.md) |
 | Understand review gates, retries and recovery | [Protocol](docs/PROTOCOL.md) |
-| Choose models, roles and benchmarks | [Example profiles](configs/) |
+| Choose models, roles and weights | [Example profiles](configs/) |
 | Diagnose setup or landing issues | [Troubleshooting](docs/reference.md#troubleshooting) |
 
 ## Contributors

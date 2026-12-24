@@ -1,4 +1,4 @@
-"""Provider-agnostic 1:1 (and multi-slot) long-lived partner session binding, busy detection, fork tracking, and handoff."""
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,7 +19,6 @@ _TERMINAL_TASK_STATES = frozenset(("finished", "completed", "done", "failed", "c
 _TERMINAL_LINE_RE = re.compile(r"\b(finished|completed|done|failed|cancelled|stopped)\b", re.IGNORECASE)
 _SESSION_TOKEN_RE = re.compile(r"\bsession(?:_id)?=([^\s,;]+)")
 
-
 def _validate_token(value: str, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be a string")
@@ -30,109 +29,38 @@ def _validate_token(value: str, label: str) -> str:
         raise ValueError(f"{label} must not contain control characters")
     return cleaned
 
+def _slot(value):
+    return DEFAULT_SLOT if value is None or isinstance(value, str) and not value.strip() else _validate_token(value, 'slot')
 
-def _validate_owner_id(owner_id: str) -> str:
-    return _validate_token(owner_id, "owner_id")
+def _stem(value, label, size):
+    prefix = re.sub('[^A-Za-z0-9._-]+', '_', value).strip('._-')[:size] or label
+    return f"{prefix}_{hashlib.sha256(value.encode()).hexdigest()[:12]}"
 
+def safe_owner_id(owner_id):
+    return _stem(_validate_token(owner_id, 'owner_id'), 'owner', 48)
 
-def _validate_slot(slot: str | None) -> str:
-    if slot is None:
-        return DEFAULT_SLOT
-    if not isinstance(slot, str):
-        raise ValueError("slot must be a string")
-    cleaned = slot.strip()
-    if not cleaned:
-        return DEFAULT_SLOT
-    return _validate_token(cleaned, "slot")
+def partners_dir(root):
+    return Path(root).expanduser().resolve() / 'partners'
 
+def partner_path(root, owner_id, slot=DEFAULT_SLOT):
+    slot = _slot(slot)
+    suffix = '' if slot == DEFAULT_SLOT else '__' + _stem(slot, 'slot', 40)
+    path = partners_dir(root) / f'{safe_owner_id(owner_id)}{suffix}.json'
+    if path.is_symlink() or not path.resolve().is_relative_to(path.parent):
+        raise ValueError('Unsafe partner path')
+    return path
 
-def safe_owner_id(owner_id: str) -> str:
-    """Sanitize owner_id into a collision-resistant, path-traversal-safe filename stem."""
-    cleaned = _validate_owner_id(owner_id)
-    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("._-")[:48] or "owner"
-    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
-
-
-def safe_slot_id(slot: str) -> str:
-    """Sanitize slot into a collision-resistant, path-traversal-safe filename component."""
-    cleaned = _validate_slot(slot)
-    prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("._-")[:40] or "slot"
-    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
-
-
-def partners_dir(root: Path) -> Path:
-    return Path(root).expanduser().resolve() / "partners"
-
-
-def partner_filename(owner_id: str, slot: str = DEFAULT_SLOT) -> str:
-    """Return the record filename before resolution, for checking the entry itself."""
-    norm_slot = _validate_slot(slot)
-    owner_stem = safe_owner_id(owner_id)
-    if norm_slot == DEFAULT_SLOT:
-        return f"{owner_stem}.json"
-    return f"{owner_stem}__{safe_slot_id(norm_slot)}.json"
-
-
-def partner_path(root: Path, owner_id: str, slot: str = DEFAULT_SLOT) -> Path:
-    base = partners_dir(root)
-    target = (base / partner_filename(owner_id, slot)).resolve()
-    if not target.is_relative_to(base):
-        raise ValueError(f"Unsafe partner path resolved for owner_id={owner_id!r}, slot={norm_slot!r}")
-    return target
-
-
-def _lock_name(owner_id: str, slot: str = DEFAULT_SLOT) -> str:
-    norm_slot = _validate_slot(slot)
-    owner_stem = safe_owner_id(owner_id)
-    if norm_slot == DEFAULT_SLOT:
-        return f".{owner_stem}.lock"
-    return f".{owner_stem}__{safe_slot_id(norm_slot)}.lock"
-
-
-def _default_record(owner_id: str, provider: str | None = None, *, slot: str = DEFAULT_SLOT) -> dict:
-    norm_slot = _validate_slot(slot)
-    return {
-        "version": SCHEMA_VERSION,
-        "owner_id": owner_id,
-        "slot": norm_slot,
-        "provider": provider or "codex",
-        "partner_session_id": None,
-        "active_relay_run": None,
-        "active_task": None,
-        "fork_sessions": [],
-        "pending_backflow": [],
-        "delivered_backflow": [],
-        "backflow_seq": 0,
-        "inherit_handoff": None,
-        "previous_partner_session_id": None,
-        "previous_owner_id": None,
-        "updated_at": store.timestamp(),
-    }
-
-
-def _normalize_record(
-    raw: dict,
-    owner_id: str,
-    fallback_provider: str | None = None,
-    *,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    norm_slot = _validate_slot(slot)
-    rec = _default_record(owner_id, fallback_provider, slot=norm_slot)
-    if isinstance(raw, dict):
-        rec.update(raw)
-        # Keep raw untouched for the migration comparison, including status-only upgrades.
-        if isinstance(raw.get("pending_backflow"), list):
-            rec["pending_backflow"] = [dict(n) if isinstance(n, dict) else n for n in raw["pending_backflow"]]
-    rec["version"] = SCHEMA_VERSION
-    rec["owner_id"] = owner_id
-    rec["slot"] = norm_slot
-    if not rec.get("provider"):
-        rec["provider"] = fallback_provider or "codex"
-    if not isinstance(rec.get("fork_sessions"), list):
-        rec["fork_sessions"] = []
+def partner_snapshot(raw, owner_id, fallback_provider=None, *, slot=DEFAULT_SLOT):
+    owner_id, slot = _validate_token(owner_id, 'owner_id'), _slot(slot)
+    if not isinstance(raw, dict) or raw.get('owner_id', owner_id) != owner_id or raw.get('slot', slot) != slot:
+        raise ValueError('Invalid partner record or mismatched owner/slot')
+    rec = dict(partner_session_id=None, active_relay_run=None, active_task=None, fork_sessions=[],
+               pending_backflow=[], delivered_backflow=[], backflow_seq=0, inherit_handoff=None,
+               previous_partner_session_id=None, previous_owner_id=None, updated_at=store.timestamp()) | raw
+    rec.update(version=SCHEMA_VERSION, owner_id=owner_id, slot=slot,
+               provider=raw.get('provider') or fallback_provider or 'codex')
+    if not isinstance(rec['fork_sessions'], list):
+        rec['fork_sessions'] = []
     seq = rec["backflow_seq"]
     if type(seq) is not int or seq < 0:
         raise ValueError("Invalid partner backflow counter")
@@ -140,6 +68,7 @@ def _normalize_record(
     for key in ("pending_backflow", "delivered_backflow"):
         if not isinstance(rec[key], list):
             raise ValueError(f"Invalid {key}")
+        rec[key] = [dict(n) if isinstance(n, dict) else n for n in rec[key]]
         for note in rec[key]:
             if not isinstance(note, dict) or not isinstance(note.get("summary"), str):
                 raise ValueError("Invalid backflow note")
@@ -163,395 +92,157 @@ def _normalize_record(
     rec["backflow_seq"] = seq
     return rec
 
+_sid = runtime._valid_session_str
 
-def partner_snapshot(raw: dict, owner_id: str, fallback_provider: str | None = None,
-                     *, slot: str = DEFAULT_SLOT) -> dict:
-    """Normalize a decoded snapshot without locks, active-run lookups or migration writes."""
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
-    if not isinstance(raw, dict) or raw.get("owner_id", owner_id) != owner_id or raw.get("slot", norm_slot) != norm_slot:
-        raise ValueError("Invalid partner record or mismatched owner/slot")
-    return _normalize_record(raw, owner_id, fallback_provider, slot=norm_slot)
+def _pid_alive(pid):
+    return isinstance(pid, int) and pid > 0 and runtime.pid_identity(pid) is not None
 
-
-def _read_record(
-    root: Path,
-    owner_id: str,
-    fallback_provider: str | None = None,
-    *,
-    slot: str = DEFAULT_SLOT,
-) -> tuple[dict, bool]:
-    norm_slot = _validate_slot(slot)
-    path = partner_path(root, owner_id, slot=norm_slot)
+def _read(path):
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return _default_record(owner_id, fallback_provider, slot=norm_slot), False
-    rec = partner_snapshot(raw, owner_id, fallback_provider, slot=norm_slot)
-    # All callers hold the slot lock. Persist migrations even on read-only lookups.
-    changed = _sync_active_batch(root, rec)
-    if changed or rec != raw:
-        _write_record(root, owner_id, rec, slot=norm_slot)
-    return rec, True
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
 
+def _board(root, run):
+    path = Path(run)
+    if not path.is_absolute():
+        root = Path(root).expanduser().resolve()
+        path = root / 'runs' / run
+        if not (path / 'state.json').is_file():
+            path = root / run
+    return _read(path if path.name == 'state.json' else path / 'state.json'), path
 
-def _write_record(root: Path, owner_id: str, rec: dict, *, slot: str = DEFAULT_SLOT) -> None:
-    norm_slot = _validate_slot(slot)
-    rec["version"] = SCHEMA_VERSION
-    rec["slot"] = norm_slot
-    rec["updated_at"] = store.timestamp()
-    path = partner_path(root, owner_id, slot=norm_slot)
-    store.atomic_write(path, json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
-
-
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts or not isinstance(ts, str):
-        return None
+def _task_status(path):
     try:
-        dt = datetime.fromisoformat(ts)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    return runtime.pid_identity(pid) is not None
-
-
-def _resolve_run_state_path(root: Path, active_run: str) -> Path:
-    root_resolved = Path(root).expanduser().resolve()
-    cand = Path(active_run)
-    if cand.is_absolute():
-        if cand.name == "state.json":
-            return cand
-        return cand / "state.json"
-    runs_cand = root_resolved / "runs" / active_run / "state.json"
-    if runs_cand.is_file():
-        return runs_cand
-    direct_cand = root_resolved / active_run / "state.json"
-    if direct_cand.is_file():
-        return direct_cand
-    return runs_cand
-
-
-def _parse_task_status_file(path: Path) -> tuple[bool, str | None]:
-    """Return (is_finished, session_id) from a JSON or line-oriented task status file."""
-    if not path.is_file():
-        return False, None
-    try:
-        with path.open("rb") as stream:
-            raw = stream.read(64 * 1024).decode("utf-8", errors="replace").strip()
+        with Path(path).open('rb') as stream:
+            raw = stream.read(65536).decode(errors='replace').strip()
     except OSError:
         return False, None
-    if not raw:
-        return False, None
-    if raw.startswith("{"):
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            obj = None
-        if isinstance(obj, dict):
-            st_val = str(obj.get("status") or "").strip().lower()
-            sid = obj.get("session_id") or obj.get("thread_id")
-            if isinstance(sid, str):
-                sid = sid.strip()
-                if not sid or sid.startswith("-") or any(ch.isspace() for ch in sid):
-                    sid = None
-            else:
-                sid = None
-            return st_val in _TERMINAL_TASK_STATES, sid
-    found_sid = None
-    is_done = False
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m_sid = _SESSION_TOKEN_RE.search(line)
-        if m_sid:
-            cand = m_sid.group(1).strip()
-            if cand and not cand.startswith("-"):
-                found_sid = cand
-        if _TERMINAL_LINE_RE.search(line):
-            is_done = True
-    return is_done, found_sid
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        done = str(obj.get('status')).strip().lower() in _TERMINAL_TASK_STATES
+        return done, _sid(obj.get('session_id') or obj.get('thread_id'))
+    ids = filter(_sid, _SESSION_TOKEN_RE.findall(raw))
+    return bool(_TERMINAL_LINE_RE.search(raw)), next(reversed(list(ids)), None)
 
+def _task_live(task):
+    if isinstance(task.get('pid'), int):
+        return _pid_alive(task['pid'])
+    try:
+        start = datetime.fromisoformat(task['started_at'])
+        elapsed = datetime.now(timezone.utc) - (start if start.tzinfo else start.replace(tzinfo=timezone.utc))
+        return -5 <= elapsed.total_seconds() < TASK_GRACE_SECONDS
+    except (ValueError, TypeError, KeyError):
+        return False
 
-def _valid_sid_or_none(value) -> str | None:
-    if not isinstance(value, str):
-        return None
-    s = value.strip()
-    if not s or s.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in s):
-        return None
-    return s
+def _active(a):
+    return a['status'] == 'claimed' or runtime.process_liveness(a)['status'] != 'exited' or (
+        a.get('launcher_start') and runtime.pid_identity(a.get('launcher')) == a['launcher_start'])
 
-
-def refresh_busy_state(root: Path, rec: dict) -> dict:
-    """Refresh active_relay_run & active_task liveness in-place and return busy details."""
-    changed = False
-    busy = False
-    busy_reason = None
-    steer_hint = None
-
-    # 1. Inspect active_relay_run
-    active_run = rec.get("active_relay_run")
-    if active_run:
-        state_path = _resolve_run_state_path(root, str(active_run))
-        st = None
-        if state_path.is_file():
-            try:
-                loaded = json.loads(state_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    st = loaded
-            except (OSError, ValueError):
-                st = None
-        if st is None:
-            rec["active_relay_run"] = None
-            changed = True
+def _refresh(rec, board, path):
+    reason = hint = None
+    worker = (board.get('participants') or {}).get('worker') or {}
+    if worker.get('session_origin') != 'partner_fork' and not rec['partner_session_id']:
+        rec['partner_session_id'] = _sid(worker.get('session_id') or board.get('session_id'))
+    if not board or board.get('next') == 'closed':
+        rec['active_relay_run'] = None
+    else:
+        turn = board.get('next')
+        if turn == 'worker' or any(map(_active, store.active_attempts(board))):
+            reason, hint = 'relay_worker_active', f"Worker active. Use relay steer {path} '<note>'"
         else:
-            wpart = (st.get("participants") or {}).get("worker") or {}
-            sid = _valid_sid_or_none(wpart.get("session_id") or st.get("session_id"))
-            origin = wpart.get("session_origin")
-            if sid and origin != "partner_fork" and not rec.get("partner_session_id"):
-                rec["partner_session_id"] = sid
-                changed = True
-            nxt = st.get("next")
-            if nxt == "closed":
-                rec["active_relay_run"] = None
-                changed = True
-            else:
-                run_id = st.get("id") or state_path.parent.name
-                run_ref = str(state_path.parent)
-                worker_active = False
-                for att in st.get("attempts") or []:
-                    if att.get("status") == "claimed":
-                        worker_active = True
-                        break
-                    if att.get("status") == "running":
-                        live = runtime.process_liveness(att)
-                        if live["status"] != "exited":
-                            worker_active = True
-                            break
-                        if att.get("launcher_start") and runtime.pid_identity(att.get("launcher")) == att["launcher_start"]:
-                            worker_active = True
-                            break
-                busy = True
-                if worker_active or nxt == "worker":
-                    busy_reason = "relay_worker_active"
-                    steer_hint = (
-                        f"Worker is active in relay run {run_id}. "
-                        f"Use `relay steer {run_ref} '<note>'` to queue guidance without interrupting."
-                    )
-                else:
-                    busy_reason = "relay_open_gate"
-                    steer_hint = (
-                        f"Relay run {run_id} is open at the {nxt} gate. "
-                        f"Advance with `relay post {run_ref} ...`, steer with `relay steer {run_ref} '<note>'`, "
-                        f"or fork an isolated session."
-                    )
-
-    # 2. Inspect active_task
-    task = rec.get("active_task")
+            reason, hint = 'relay_open_gate', f"Open {turn} gate. Use relay post {path} ... or relay steer {path} '<note>'"
+    task = rec['active_task']
     if isinstance(task, dict):
-        task_done = False
-        status_file = task.get("status_file")
-        if status_file:
-            done, sid = _parse_task_status_file(Path(status_file))
-            if sid and not rec.get("partner_session_id"):
-                rec["partner_session_id"] = sid
-                changed = True
-            if done:
-                rec["active_task"] = None
-                changed = True
-                task_done = True
-        if not task_done and rec.get("active_task") is not None:
-            pid = task.get("pid")
-            task_busy = False
-            if isinstance(pid, int):
-                task_busy = _pid_alive(pid)
-            else:
-                started = _parse_iso(task.get("started_at"))
-                if started is not None:
-                    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-                    task_busy = -5.0 <= elapsed < TASK_GRACE_SECONDS
-            if task_busy:
-                if not busy:
-                    busy = True
-                    busy_reason = "active_task"
-                    ref = task.get("ref") or "external-task"
-                    steer_hint = f"Active task {ref} is running on the main partner session; use a forked session."
-            else:
-                rec["active_task"] = None
-                changed = True
-    elif task is not None:
-        rec["active_task"] = None
-        changed = True
+        done, sid = _task_status(task['status_file']) if task.get('status_file') else (False, None)
+        rec['partner_session_id'] = rec['partner_session_id'] or sid
+        if not done and _task_live(task):
+            return (reason, hint) if reason else ('active_task', 'Task active. Use a forked session.')
+    rec['active_task'] = None
+    return reason, hint
 
-    return {
-        "busy": busy,
-        "busy_reason": busy_reason,
-        "changed": changed,
-        "active_relay_run": rec.get("active_relay_run"),
-        "active_task": rec.get("active_task"),
-        "steer_hint": steer_hint,
-    }
+@contextmanager
+def _transaction(root, owner, slot, provider=None, *, write=True, refresh=False):
+    owner, slot = _validate_token(owner, 'owner_id'), _slot(slot)
+    path = partner_path(root, owner, slot)
+    with store.locked(path.parent, name=f'.{path.stem}.lock'):
+        exists = path.exists()
+        raw = json.loads(path.read_text(encoding='utf-8')) if exists else {}
+        rec = partner_snapshot(raw, owner, provider, slot=slot)
+        run = rec['active_relay_run']
+        board, ref = _board(root, run) if run else ({}, None)
+        if rec.get('active_backflow_batch') and run:
+            _sync_active_batch(rec, board)
+        reason, hint = _refresh(rec, board, ref) if refresh else (None, None)
+        yield rec, dict(exists=exists, busy=bool(reason), busy_reason=reason, steer_hint=hint)
+        if write or exists and rec != raw:
+            rec['updated_at'] = store.timestamp()
+            store.atomic_json(path, rec)
 
+def show_partner(root, owner_id, *, slot=DEFAULT_SLOT):
+    with _transaction(root, owner_id, slot, write=False, refresh=True) as (rec, info):
+        return rec | info
 
-def show_partner(root: Path, owner_id: str, *, slot: str = DEFAULT_SLOT) -> dict:
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
-    pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
-        rec, exists = _read_record(root, owner_id, slot=norm_slot)
-        busy_info = refresh_busy_state(root, rec)
-        if exists and busy_info["changed"]:
-            _write_record(root, owner_id, rec, slot=norm_slot)
-        out = dict(rec)
-        out["exists"] = exists
-        out["busy"] = busy_info["busy"]
-        out["busy_reason"] = busy_info["busy_reason"]
-        out["steer_hint"] = busy_info["steer_hint"]
-        return out
+def _records(root):
+    return (_read(p) for p in partners_dir(root).glob('*.json') if not p.name.startswith('.') and not p.is_symlink())
 
+def list_owner_slots(root, owner_id):
+    owner = _validate_token(owner_id, 'owner_id')
+    slots = {_slot(r.get('slot')) for r in _records(root) if r.get('owner_id') == owner}
+    return [show_partner(root, owner, slot=s) for s in sorted(slots)]
 
-def list_owner_slots(root: Path, owner_id: str) -> list[dict]:
-    """List all persisted partner slots for owner_id with refreshed busy state."""
-    owner_id = _validate_owner_id(owner_id)
-    pdir = partners_dir(root)
-    slots: set[str] = set()
-    if pdir.is_dir():
-        for fp in sorted(pdir.glob("*.json")):
-            if fp.name.startswith("."):
-                continue
-            try:
-                raw = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(raw, dict) and raw.get("owner_id") == owner_id:
-                s_val = raw.get("slot") or DEFAULT_SLOT
-                slots.add(str(s_val))
-    return [show_partner(root, owner_id, slot=s) for s in sorted(slots)]
-
-
-def resolve_partner(
-    root: Path,
-    owner_id: str,
-    *,
-    mode: str = "relay",
-    provider: str | None = None,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
+def resolve_partner(root, owner_id, *, mode='relay', provider=None, slot=DEFAULT_SLOT):
     if mode not in RESOLVE_MODES:
-        raise ValueError(f"Invalid partner mode {mode!r} (expected one of {RESOLVE_MODES})")
-    pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
-        rec, exists = _read_record(root, owner_id, fallback_provider=provider, slot=norm_slot)
-        busy_info = refresh_busy_state(root, rec)
-        if exists and busy_info["changed"]:
-            _write_record(root, owner_id, rec, slot=norm_slot)
-
-        eff_provider = provider or rec.get("provider") or "codex"
-        spec = providers.get_provider(eff_provider)
-        caps = spec.get("capabilities") or {}
-        supports_resume = bool(caps.get("resume", False))
-        supports_fork = bool(caps.get("fork", False))
-        sid = _valid_sid_or_none(rec.get("partner_session_id"))
-
-        decision = {
-            "owner_id": owner_id,
-            "slot": norm_slot,
-            "mode": mode,
-            "provider": eff_provider,
-            "capabilities": {"resume": supports_resume, "fork": supports_fork},
-            "action": None,
-            "reason": None,
-            "session_id": None,
-            "fork_from_session": None,
-            "partner_session_id": sid,
-            "busy": busy_info["busy"],
-            "busy_reason": busy_info["busy_reason"],
-            "active_relay_run": rec.get("active_relay_run"),
-            "active_task": rec.get("active_task"),
-            "steer_hint": busy_info["steer_hint"],
-            "pending_backflow": [],
-            "inherit_handoff": None,
-        }
-
+        raise ValueError(f'Invalid partner mode {mode!r}')
+    with _transaction(root, owner_id, slot, provider, write=False, refresh=True) as (rec, info):
+        info.pop('exists')
+        provider = provider or rec['provider']
+        caps = providers.get_provider(provider).get('capabilities') or {}
+        sid = _sid(rec['partner_session_id'])
+        result = dict(info, owner_id=rec['owner_id'], slot=rec['slot'], mode=mode, provider=provider,
+                      capabilities={k: bool(caps.get(k)) for k in ('resume', 'fork')}, session_id=None,
+                      fork_from_session=None, partner_session_id=sid, active_relay_run=rec['active_relay_run'],
+                      active_task=rec['active_task'], pending_backflow=[], inherit_handoff=None, action='new')
         if not sid:
-            if rec.get("inherit_handoff") and mode != "panel_r1":
-                decision["action"] = "new_with_handoff"
-                decision["reason"] = "lazy_handoff_pending"
-                decision["inherit_handoff"] = rec["inherit_handoff"]
-            else:
-                decision["action"] = "new"
-                decision["reason"] = "panel_r1_no_partner_session" if mode == "panel_r1" else "no_partner_session"
-        elif not supports_resume:
-            decision["action"] = "new"
-            decision["reason"] = "provider_no_resume"
-        elif mode in ISOLATED_MODES:
-            if supports_fork:
-                decision["action"] = "fork"
-                decision["reason"] = "debate_isolated_r1" if mode == "debate" else f"{mode}_isolated"
-                decision["fork_from_session"] = sid
-            else:
-                decision["action"] = "new"
-                decision["reason"] = "provider_no_fork_fallback"
-        elif busy_info["busy"]:
-            if supports_fork:
-                decision["action"] = "fork"
-                decision["reason"] = busy_info["busy_reason"] or "partner_busy"
-                decision["fork_from_session"] = sid
-            else:
-                decision["action"] = "new"
-                decision["reason"] = "provider_no_fork_fallback"
-        else:
-            decision["action"] = "resume"
-            decision["reason"] = "partner_idle"
-            decision["session_id"] = sid
-            decision["pending_backflow"] = list(rec.get("pending_backflow") or [])
+            if rec['inherit_handoff'] and mode != 'panel_r1':
+                return dict(result, action='new_with_handoff', reason='lazy_handoff_pending',
+                            inherit_handoff=rec['inherit_handoff'])
+            return dict(result, reason='panel_r1_no_partner_session' if mode == 'panel_r1' else 'no_partner_session')
+        if not caps.get('resume'):
+            return dict(result, reason='provider_no_resume')
+        if mode in ISOLATED_MODES or info['busy']:
+            if not caps.get('fork'):
+                return dict(result, reason='provider_no_fork_fallback')
+            reason = dict(debate='debate_isolated_r1', panel_r1='panel_r1_isolated').get(mode, info['busy_reason'])
+            return dict(result, action='fork', reason=reason, fork_from_session=sid)
+        return dict(result, action='resume', reason='partner_idle', session_id=sid, pending_backflow=rec['pending_backflow'])
 
-        return decision
-
-
-def record_launch(
-    root: Path,
-    owner_id: str,
-    *,
-    kind: str = "main",
-    provider: str | None = None,
-    session_id: str | None = None,
-    relay_run: str | None = None,
-    task_ref: str | None = None,
-    pid: int | None = None,
-    status_file: str | None = None,
-    consume_handoff: bool = False,
-    consume_backflow: bool = False,
-    backflow_ids: list[str] | None = None,
-    attempt: str | None = None,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
+def _bind(rec, kind, sid):
     if kind not in LAUNCH_KINDS:
-        raise ValueError(f"Invalid launch kind {kind!r} (expected one of {LAUNCH_KINDS})")
+        raise ValueError(f'Invalid session kind {kind!r}')
+    if sid and kind == 'main':
+        rec.update(partner_session_id=sid, fork_sessions=[s for s in rec['fork_sessions'] if s != sid])
+    elif sid and sid != rec['partner_session_id'] and sid not in rec['fork_sessions']:
+        rec['fork_sessions'].append(sid)
+
+def record_launch(root, owner_id, *, kind='main', provider=None, session_id=None, relay_run=None,
+                  task_ref=None, pid=None, status_file=None, consume_handoff=False, consume_backflow=False,
+                  backflow_ids=None, attempt=None, slot=DEFAULT_SLOT):
     if provider is not None:
         providers.get_provider(provider)
-    session_id = providers.validate_session_id(session_id, label="session_id")
+    session_id = providers.validate_session_id(session_id, label='session_id')
     if pid is not None and (not isinstance(pid, int) or pid <= 0):
-        raise ValueError("pid must be a positive integer")
-
-    pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
-        rec, _ = _read_record(root, owner_id, fallback_provider=provider, slot=norm_slot)
-        busy = refresh_busy_state(root, rec)["busy"]
+        raise ValueError('pid must be a positive integer')
+    with _transaction(root, owner_id, slot, provider, refresh=True) as (rec, info):
         batch = None
         if kind == "main" and consume_backflow:
             pending = rec["pending_backflow"]
             selected = {n["id"] for n in pending} if backflow_ids is None else set(backflow_ids)
-            if selected and (busy or (session_id and rec.get("partner_session_id") not in (None, session_id))):
+            if selected and (info["busy"] or (session_id and rec.get("partner_session_id") not in (None, session_id))):
                 raise store.ConflictError("Partner busy or changed. Resolve again before consuming backflow.")
             if selected - {n["id"] for n in pending}:
                 raise store.ConflictError("Stale backflow snapshot. Resolve again.")
@@ -565,251 +256,83 @@ def record_launch(
                         rec["delivered_backflow"].append(note)
                 rec["pending_backflow"] = [n for n in pending if n["id"] not in selected]
                 rec["active_backflow_batch"] = batch if relay_run else None
-        if provider:
-            rec["provider"] = provider
+        rec["provider"] = provider or rec["provider"]
         if kind == "main":
-            if session_id:
-                rec["partner_session_id"] = session_id
-                if session_id in rec["fork_sessions"]:
-                    rec["fork_sessions"] = [s for s in rec["fork_sessions"] if s != session_id]
             if relay_run:
-                rec["active_relay_run"] = str(relay_run)
+                rec['active_relay_run'] = str(relay_run)
             if task_ref or pid is not None or status_file:
-                rec["active_task"] = {
-                    "ref": str(task_ref or ""),
-                    "pid": pid,
-                    "status_file": str(status_file) if status_file else None,
-                    "started_at": store.timestamp(),
-                }
+                rec['active_task'] = dict(ref=str(task_ref or ''), pid=pid, started_at=store.timestamp(),
+                                          status_file=str(status_file) if status_file else None)
             if consume_handoff:
-                rec["inherit_handoff"] = None
-        else:
-            if session_id and session_id != rec.get("partner_session_id"):
-                if session_id not in rec["fork_sessions"]:
-                    rec["fork_sessions"].append(session_id)
-        _write_record(root, owner_id, rec, slot=norm_slot)
-        return dict(rec, backflow_batch=batch)
+                rec['inherit_handoff'] = None
+        _bind(rec, kind, session_id)
+    return dict(rec, backflow_batch=batch)
 
+def record_finish(root, owner_id, *, kind='main', session_id=None, relay_run=None, task_ref=None,
+                  backflow=None, clear_active=False, slot=DEFAULT_SLOT):
+    sid = providers.validate_session_id(session_id, label='session_id')
+    with _transaction(root, owner_id, slot) as (rec, _):
+        _bind(rec, kind, sid)
+        if kind == 'main':
+            run, task = rec['active_relay_run'], rec['active_task']
+            if clear_active or run and relay_run and Path(run).name == Path(relay_run).name:
+                rec['active_relay_run'] = None
+            if clear_active or task_ref is not None and isinstance(task, dict) and task.get('ref') == task_ref:
+                rec['active_task'] = None
+        elif backflow and backflow.strip():
+            rec['backflow_seq'] += 1
+            rec['pending_backflow'].append(dict(id=f"bf-{rec['backflow_seq']}", status='pending',
+                                                time=store.timestamp(), session_id=sid,
+                                                relay_run=str(relay_run) if relay_run else None,
+                                                summary=store.bounded_text(backflow, limit=2000)))
+    return rec
 
-def _same_run_ref(active_val: str | None, candidate: str | None) -> bool:
-    if not active_val or not candidate:
-        return False
-    a = str(active_val).strip()
-    b = str(candidate).strip()
-    return a == b or Path(a).name == Path(b).name
-
-
-def record_finish(
-    root: Path,
-    owner_id: str,
-    *,
-    kind: str = "main",
-    session_id: str | None = None,
-    relay_run: str | None = None,
-    task_ref: str | None = None,
-    backflow: str | None = None,
-    clear_active: bool = False,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
-    if kind not in LAUNCH_KINDS:
-        raise ValueError(f"Invalid finish kind {kind!r} (expected one of {LAUNCH_KINDS})")
-    session_id = providers.validate_session_id(session_id, label="session_id")
-    bf_text = store.bounded_text(backflow, limit=2000) if (backflow is not None and backflow.strip()) else None
-
-    pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
-        rec, _ = _read_record(root, owner_id, slot=norm_slot)
-        if kind == "main":
-            if session_id:
-                rec["partner_session_id"] = session_id
-                if session_id in rec["fork_sessions"]:
-                    rec["fork_sessions"] = [s for s in rec["fork_sessions"] if s != session_id]
-            if clear_active:
-                rec["active_relay_run"] = None
-                rec["active_task"] = None
-            else:
-                if relay_run is not None and _same_run_ref(rec.get("active_relay_run"), relay_run):
-                    rec["active_relay_run"] = None
-                if task_ref is not None:
-                    cur_task = rec.get("active_task")
-                    if isinstance(cur_task, dict) and cur_task.get("ref") == task_ref:
-                        rec["active_task"] = None
-        else:
-            if session_id and session_id != rec.get("partner_session_id"):
-                if session_id not in rec["fork_sessions"]:
-                    rec["fork_sessions"].append(session_id)
-            if bf_text:
-                notes = rec.setdefault("pending_backflow", [])
-                rec["backflow_seq"] += 1
-                notes.append({
-                    "id": f"bf-{rec['backflow_seq']}",
-                    "status": "pending",
-                    "time": store.timestamp(),
-                    "session_id": session_id,
-                    "relay_run": str(relay_run) if relay_run else None,
-                    "summary": bf_text,
-                })
-        _write_record(root, owner_id, rec, slot=norm_slot)
-        return dict(rec)
-
-
-def _prepare_handoff_single(
-    root: Path,
-    *,
-    old_owner: str,
-    new_owner: str,
-    slot: str,
-    clean_summary: str | None,
-    handoff_file: str | None,
-    provider: str | None,
-) -> dict:
-    pdir = partners_dir(root)
-    old_sid = None
-    old_provider = None
-    with store.locked(pdir, name=_lock_name(old_owner, slot=slot)):
-        old_rec, old_exists = _read_record(root, old_owner, slot=slot)
-        if old_exists:
-            old_sid = _valid_sid_or_none(old_rec.get("partner_session_id"))
-            old_provider = old_rec.get("provider")
-
-    with store.locked(pdir, name=_lock_name(new_owner, slot=slot)):
-        rec, _ = _read_record(root, new_owner, fallback_provider=provider or old_provider, slot=slot)
-        rec["provider"] = provider or old_provider or rec.get("provider") or "codex"
-        rec["partner_session_id"] = None
-        rec["previous_partner_session_id"] = old_sid
-        rec["previous_owner_id"] = old_owner
-        rec["inherit_handoff"] = {
-            "from_owner_id": old_owner,
-            "from_slot": slot,
-            "from_session_id": old_sid,
-            "handoff_file": str(handoff_file) if handoff_file else None,
-            "summary": clean_summary,
-            "created_at": store.timestamp(),
-        }
-        _write_record(root, new_owner, rec, slot=slot)
-        return dict(rec)
-
-
-def prepare_handoff(
-    root: Path,
-    *,
-    old_owner: str,
-    new_owner: str,
-    summary: str | None = None,
-    handoff_file: str | None = None,
-    provider: str | None = None,
-    slot: str = DEFAULT_SLOT,
-    all_slots: bool = False,
-) -> dict:
-    old_owner = _validate_owner_id(old_owner)
-    new_owner = _validate_owner_id(new_owner)
-    if old_owner == new_owner:
-        raise ValueError("old_owner and new_owner must be different")
+def prepare_handoff(root, *, old_owner, new_owner, summary=None, handoff_file=None, provider=None,
+                    slot=DEFAULT_SLOT, all_slots=False):
+    old, new = (_validate_token(o, 'owner_id') for o in (old_owner, new_owner))
+    if old == new:
+        raise ValueError('old_owner and new_owner must be different')
     if provider is not None:
         providers.get_provider(provider)
-    clean_summary = store.bounded_text(summary, limit=4000) if (summary is not None and summary.strip()) else None
+    summary = store.bounded_text(summary, limit=4000) if summary and summary.strip() else None
+    slots = ([r['slot'] for r in list_owner_slots(root, old)] or [DEFAULT_SLOT]) if all_slots else [_slot(slot)]
+    records = {}
+    for name in slots:
+        with ExitStack() as stack:
+            # Stable ordering prevents simultaneous reverse handoffs from deadlocking.
+            pair = {o: stack.enter_context(_transaction(root, o, name, write=o == new)) for o in sorted((old, new))}
+            source, info = pair[old]
+            rec = records[name] = pair[new][0]
+            sid = _sid(source['partner_session_id'])
+            rec.update(provider=provider or (source if info['exists'] else rec)['provider'],
+                       partner_session_id=None, previous_partner_session_id=sid, previous_owner_id=old,
+                       inherit_handoff=dict(from_owner_id=old, from_slot=name, from_session_id=sid,
+                                            handoff_file=str(handoff_file) if handoff_file else None, summary=summary,
+                                            created_at=store.timestamp()))
+    if all_slots:
+        return dict(old_owner=old, new_owner=new, all_slots=True, slots=slots, records=records)
+    return records[slots[0]]
 
-    if not all_slots:
-        norm_slot = _validate_slot(slot)
-        return _prepare_handoff_single(
-            root,
-            old_owner=old_owner,
-            new_owner=new_owner,
-            slot=norm_slot,
-            clean_summary=clean_summary,
-            handoff_file=handoff_file,
-            provider=provider,
-        )
-
-    existing = list_owner_slots(root, old_owner)
-    target_slots = [str(item.get("slot") or DEFAULT_SLOT) for item in existing] or [DEFAULT_SLOT]
-    records: dict[str, dict] = {}
-    for s_name in target_slots:
-        records[s_name] = _prepare_handoff_single(
-            root,
-            old_owner=old_owner,
-            new_owner=new_owner,
-            slot=s_name,
-            clean_summary=clean_summary,
-            handoff_file=handoff_file,
-            provider=provider,
-        )
-    return {
-        "old_owner": old_owner,
-        "new_owner": new_owner,
-        "all_slots": True,
-        "slots": target_slots,
-        "records": records,
-    }
-
-
-def reset_partner(
-    root: Path,
-    owner_id: str,
-    *,
-    clear_handoff: bool = False,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot)
-    pdir = partners_dir(root)
-    with store.locked(pdir, name=_lock_name(owner_id, slot=norm_slot)):
-        rec, _ = _read_record(root, owner_id, slot=norm_slot)
-        old_sid = _valid_sid_or_none(rec.get("partner_session_id"))
-        if old_sid:
-            rec["previous_partner_session_id"] = old_sid
-        rec["partner_session_id"] = None
-        rec["active_relay_run"] = None
-        rec["active_task"] = None
+def reset_partner(root, owner_id, *, clear_handoff=False, slot=DEFAULT_SLOT):
+    with _transaction(root, owner_id, slot) as (rec, _):
+        if sid := _sid(rec['partner_session_id']):
+            rec['previous_partner_session_id'] = sid
+        rec.update(partner_session_id=None, active_relay_run=None, active_task=None)
         if clear_handoff:
-            rec["inherit_handoff"] = None
-        # Preserve fork_sessions and pending_backflow
-        _write_record(root, owner_id, rec, slot=norm_slot)
-        return dict(rec)
+            rec['inherit_handoff'] = None
+    return rec
 
-
-def list_forks(root: Path, *, owner_id: str | None = None, slot: str | None = None) -> dict:
-    if owner_id is not None:
-        owner_id = _validate_owner_id(owner_id)
-    norm_slot = _validate_slot(slot) if slot is not None else None
-    pdir = partners_dir(root)
-    all_primaries: set[str] = set()
-    all_forks: set[str] = set()
-    filtered_forks: set[str] = set()
-
-    if pdir.is_dir():
-        for fp in sorted(pdir.glob("*.json")):
-            if fp.name.startswith("."):
-                continue
-            try:
-                rec = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(rec, dict):
-                continue
-            prim = _valid_sid_or_none(rec.get("partner_session_id"))
-            if prim:
-                all_primaries.add(prim)
-            forks = [s for s in (_valid_sid_or_none(x) for x in (rec.get("fork_sessions") or [])) if s]
-            all_forks.update(forks)
-            rec_slot = str(rec.get("slot") or DEFAULT_SLOT)
-            owner_ok = owner_id is None or rec.get("owner_id") == owner_id
-            slot_ok = norm_slot is None or rec_slot == norm_slot
-            if owner_ok and slot_ok:
-                filtered_forks.update(forks)
-
-    selected = filtered_forks if (owner_id is not None or norm_slot is not None) else all_forks
-    disposable = sorted(selected - all_primaries)
-    return {
-        "owner_id": owner_id,
-        "slot": norm_slot,
-        "forks": disposable,
-        "fork_count": len(disposable),
-        "primary_count": len(all_primaries),
-    }
-
+def list_forks(root, *, owner_id=None, slot=None):
+    owner = _validate_token(owner_id, 'owner_id') if owner_id is not None else None
+    slot = _slot(slot) if slot is not None else None
+    primary, forks = set(), set()
+    for rec in _records(root):
+        if sid := _sid(rec.get('partner_session_id')):
+            primary.add(sid)
+        if (not owner or rec.get('owner_id') == owner) and (not slot or (rec.get('slot') or DEFAULT_SLOT) == slot):
+            forks.update(filter(None, map(_sid, rec.get('fork_sessions') or [])))
+    result = sorted(forks - primary)
+    return dict(owner_id=owner, slot=slot, forks=result, fork_count=len(result), primary_count=len(primary))
 
 def _requeue(rec: dict, note: dict, actor: str, reason: str) -> None:
     receipt = {key: note.pop(key) for key in ("batch_id", "delivered_run", "attempt", "delivered_at")}
@@ -819,12 +342,10 @@ def _requeue(rec: dict, note: dict, actor: str, reason: str) -> None:
     rec["delivered_backflow"].remove(note)
     rec["pending_backflow"].append(note)
 
-
-def _update_batch(rec: dict, batch: str, run: str, attempt: dict, stopped: bool) -> bool:
+def _update_batch(rec: dict, batch: str, run: str, attempt: dict, stopped: bool):
     """Bind Turn 1 only. Never replay a delivery whose outcome is uncertain."""
-    changed = False
     if attempt.get("gate_seq", 1) != 1 and not stopped:
-        return False
+        return
     aid = attempt.get("attempt_id")
     status = attempt.get("status")
     for note in list(rec["delivered_backflow"]):
@@ -833,25 +354,11 @@ def _update_batch(rec: dict, batch: str, run: str, attempt: dict, stopped: bool)
             continue
         if aid and not note["attempt"]:
             note["attempt"] = aid
-            changed = True
         if stopped or attempt.get("cancelled") or status in ("failed_to_start", "aborted_before_start", "cancelled"):
             _requeue(rec, note, "runtime", "STOP" if stopped else status or "cancelled")
-            changed = True
-    return changed
 
-
-def _sync_active_batch(root: Path, rec: dict) -> bool:
-    # Atomic board snapshots need no board lock. Also recovers interrupted callbacks.
-    batch = rec.get("active_backflow_batch")
-    run = rec.get("active_relay_run")
-    if not batch or not run:
-        return False
-    try:
-        board = json.loads(_resolve_run_state_path(root, run).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(board, dict):
-        return False
+def _sync_active_batch(rec, board):
+    batch, run = rec['active_backflow_batch'], rec['active_relay_run']
     attempts, events = board.get("attempts", []), board.get("events", [])
     if not isinstance(attempts, list) or not isinstance(events, list):
         return False
@@ -859,37 +366,22 @@ def _sync_active_batch(root: Path, rec: dict) -> bool:
     last = events[-1] if events else {}
     return _update_batch(rec, batch, run, first, isinstance(last, dict) and last.get("kind") == "STOP")
 
-
 def sync_backflow(root: Path, owner_id: str, *, slot: str, batch_id: str, run: str, attempt: dict) -> None:
-    """Handle pipeline backends that report launch results outside the local board."""
-    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
-        rec, _ = _read_record(root, owner_id, slot=slot)
-        if _update_batch(rec, batch_id, run, attempt, False):
-            _write_record(root, owner_id, rec, slot=slot)
+    with _transaction(root, owner_id, slot, write=False) as (rec, _):
+        _update_batch(rec, batch_id, run, attempt, False)
 
-
-def resolve_backflow(
-    root: Path, owner_id: str, note_id: str, *, batch_id: str, actor: str,
-    disposition: str, evidence: str | None = None, reason: str | None = None,
-    resolved_run: str | None = None, resolved_sha: str | None = None,
-    slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
+def resolve_backflow(root, owner_id, note_id, *, batch_id, actor, disposition, evidence=None, reason=None,
+                     resolved_run=None, resolved_sha=None, slot=DEFAULT_SLOT):
     actor = _validate_token(actor, "actor")
-    if evidence is not None and not isinstance(evidence, str):
-        raise ValueError("Evidence must be text")
-    if reason is not None and not isinstance(reason, str):
-        raise ValueError("Reason must be text")
+    if any(v is not None and not isinstance(v, str) for v in (evidence, reason)):
+        raise ValueError('Evidence and reason must be text')
     if disposition not in DISPOSITIONS:
         raise ValueError("Invalid backflow disposition")
-    if disposition == "adopted" and not evidence:
-        raise ValueError("Adoption requires evidence")
-    if disposition != "adopted" and not reason:
-        raise ValueError("Deferring or dismissing requires a reason")
+    if not (evidence if disposition == 'adopted' else reason):
+        raise ValueError('Adoption requires evidence' if disposition == 'adopted' else 'Missing reason')
     if resolved_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", resolved_sha):
         raise ValueError("Invalid resolved SHA")
-    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
-        rec, _ = _read_record(root, owner_id, slot=slot)
+    with _transaction(root, owner_id, slot, write=False) as (rec, _):
         for note in rec["delivered_backflow"]:
             if note["id"] != note_id or note["batch_id"] != batch_id:
                 continue
@@ -899,24 +391,18 @@ def resolve_backflow(
                           resolved_run=resolved_run or note["delivered_run"], resolved_sha=resolved_sha)
             if note["status"] == "delivered":
                 note.update(fields, resolved_at=store.timestamp())
-                _write_record(root, owner_id, rec, slot=slot)
             elif any(note.get(k) != v for k, v in fields.items()):
                 raise store.ConflictError("Backflow already resolved with a different receipt")
             return note
         raise store.ConflictError("Unknown or stale backflow delivery")
 
-
-def requeue_backflow(
-    root: Path, owner_id: str, note_id: str, *, batch_id: str, actor: str, reason: str,
-    delivered_run: str | None = None, attempt: str | None = None, slot: str = DEFAULT_SLOT,
-) -> dict:
-    owner_id = _validate_owner_id(owner_id)
+def requeue_backflow(root, owner_id, note_id, *, batch_id, actor, reason,
+                     delivered_run=None, attempt=None, slot=DEFAULT_SLOT):
     actor = _validate_token(actor, "actor")
     if not isinstance(reason, str):
         raise ValueError("Reason must be text")
     reason = store.bounded_text(reason)
-    with store.locked(partners_dir(root), name=_lock_name(owner_id, slot)):
-        rec, _ = _read_record(root, owner_id, slot=slot)
+    with _transaction(root, owner_id, slot, write=False) as (rec, _):
         for note in rec["pending_backflow"] + rec["delivered_backflow"]:
             if note["id"] != note_id:
                 continue
@@ -928,6 +414,5 @@ def requeue_backflow(
                 break
             if not pending:
                 _requeue(rec, note, actor, reason)
-                _write_record(root, owner_id, rec, slot=slot)
             return note
         raise store.ConflictError("Unknown, resolved or stale backflow delivery")

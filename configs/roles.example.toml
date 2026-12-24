@@ -1,10 +1,9 @@
-# Declarative modular workflow profile for `agent-relay` (`relay roles / weights / panel / pipeline`).
+# Declarative modular workflow profile for `agent-relay` (`relay roles / panel / pipeline`).
 # Copy to ~/.agent-relay/roles.toml (or pass `--profile path/to/roles.toml`) to customize.
 #
 # Hot-swap any role dynamically without editing this file:
 #   relay roles show --profile configs/roles.example.toml \
-#     --override analysis.challenger=gemini:gemini-2.5-pro:high \
-#     --focus long_context
+#     --override analysis.challenger=gemini:gemini-2.5-pro:high
 #
 # Execution dispatch_mode supports two clean patterns:
 #   1) "separate_session" (default below):
@@ -19,14 +18,6 @@
 #        --override execution.worker.partner_slot=analysis.lead
 
 name = "oss_modular_example"
-
-[benchmarks]
-# Set false to reuse default_focus without a question in the Skill.
-ask_focus = true
-default_focus = "overall"
-temperature = 10.0
-min_weight = 0.15
-max_weight = 0.80
 
 [arbitration]
 mode = "evidence_weighted"

@@ -251,7 +251,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self._req(bound, url, headers=auth)[0], 403)
         prof = roles.default_profile()
         panel.init_panel(self.base, brief="private brief", repo=self.repo, panel_id="study",
-                         profile=prof, mode="research", focus="overall")
+                         profile=prof, mode="research")
         def detail():
             code, body = self._req(port, url, headers=headers)
             self.assertEqual(code, 200, body)
